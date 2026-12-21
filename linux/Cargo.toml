@@ -1,0 +1,37 @@
+[package]
+name = "notype-linux"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT"
+description = "Native Linux dictation client for Notype (development)"
+publish = false
+
+[features]
+default = ["desktop"]
+desktop = ["dep:gtk", "dep:cpal", "dep:keyring", "dep:secret-store", "dep:zbus", "dep:tokio", "dep:futures-util"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "rustls-tls"] }
+thiserror = "2"
+url = "2"
+tempfile = "3"
+zeroize = "1"
+gtk = { package = "gtk4", version = "0.9", optional = true }
+cpal = { version = "0.15", optional = true }
+keyring = { package = "keyring-core", version = "1.1", optional = true }
+secret-store = { package = "dbus-secret-service-keyring-store", version = "1.1", features = ["crypto-rust"], optional = true }
+zbus = { version = "6.8", default-features = false, features = ["tokio", "proxy", "service"], optional = true }
+tokio = { version = "1", features = ["rt", "time", "macros", "sync"], optional = true }
+futures-util = { version = "0.3", optional = true }
+
+[[bin]]
+name = "notype-linux"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[[example]]
+name = "desktop_check"
+required-features = ["desktop"]

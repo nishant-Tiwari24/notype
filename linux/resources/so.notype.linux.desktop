@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Notype
+Comment=Private voice dictation with your AI providers
+Exec=notype-linux
+Icon=so.notype.linux
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=dictation;speech;transcription;
+StartupNotify=true
+DBusActivatable=false
+X-GNOME-UsesNotifications=true

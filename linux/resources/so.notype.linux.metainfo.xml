@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>so.notype.linux</id>
+  <name>Notype</name>
+  <summary>Dictate and refine text with your own AI providers</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="so.notype"><name>Notype contributors</name></developer>
+  <description><p>A native Linux voice dictation client with configurable transcription, literal cleanup, vocabulary, exact wording and explicit clipboard copying. Development build; desktop integration remains incomplete.</p></description>
+  <launchable type="desktop-id">so.notype.linux.desktop</launchable>
+  <url type="homepage">https://github.com/SidhCodez/notype</url>
+  <url type="bugtracker">https://github.com/SidhCodez/notype/issues</url>
+  <content_rating type="oars-1.1"/>
+</component>

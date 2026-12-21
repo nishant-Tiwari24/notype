@@ -20,6 +20,15 @@
 
 Notype is a free Mac dictation app. Hold a key, talk, and clean, punctuated text lands in whatever app you're in. You get fast AI transcription, context-aware cleanup, and voice-driven text editing, with no monthly subscription.
 
+## Linux development
+
+A native Rust + GTK4 Linux implementation is being developed in [linux/](linux/README.md).
+It includes background operation, recording banners, and opt-in insertion into supported
+accessible fields. It is **not a production Linux release**: GNOME shortcut event delivery,
+Brave compatibility and broader desktop verification remain incomplete. See the [Linux status and handoff](docs/linux/STATUS.md)
+for implemented features, build instructions and release blockers. The macOS app and
+its build remain independent.
+
 ## Quick Start
 
 1. Get the app: I hope you reposted! As soon as we hit 500 reposts, I'll DM you the download link.
