@@ -46,7 +46,9 @@ Edit Mode lets you highlight existing text and transform it with a spoken instru
 
 ## Privacy
 
-There is no Notype server, so Notype does not store or retain your data. The only information that leaves your computer are API calls to your configured transcription and LLM provider.
+Notype does not operate a server or collect telemetry. It does keep a local Run Log in your macOS Application Support folder, with up to 500 recent runs. Depending on the session, an entry can contain raw and cleaned transcripts, selected text, processing prompts, app and window details, context summaries and screenshots, custom vocabulary, and processing status. The Run Log is visible in Settings and can be cleared there. Do not treat the absence of a Notype server as meaning that no data is retained on your Mac.
+
+Audio transcription and text processing send the required audio, transcript, and any enabled context to the provider configured in Settings. Review that provider's data-handling policy before sending sensitive content.
 
 ## Custom Cleanup
 
