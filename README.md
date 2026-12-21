@@ -20,6 +20,8 @@
 
 Notype is a free Mac dictation app. Hold a key, talk, and clean, punctuated text lands in whatever app you're in. You get fast AI transcription, context-aware cleanup, and voice-driven text editing, with no monthly subscription.
 
+Windows users can build and run the [Windows desktop client](Windows/README.md), with global hold and toggle shortcuts, configurable providers, vocabulary, context-aware cleanup, and Edit Mode.
+
 ## Quick Start
 
 1. Get the app: I hope you reposted! As soon as we hit 500 reposts, I'll DM you the download link.

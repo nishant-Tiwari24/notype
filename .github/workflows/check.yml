@@ -35,3 +35,19 @@ jobs:
       - name: Check changed files for whitespace errors
         if: github.event_name == 'pull_request'
         run: git diff --check "${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}"
+
+  windows:
+    name: Verify Windows client
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Windows dependencies
+        run: python -m pip install -r Windows/requirements.txt
+      - name: Verify Windows code and tests
+        run: |
+          python -m compileall -q Windows
+          python -m unittest discover -s Windows -p 'test_*.py'
