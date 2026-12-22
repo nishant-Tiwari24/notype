@@ -21,6 +21,8 @@ pub mod hotkey;
 pub mod insertion;
 #[cfg(feature = "desktop")]
 pub mod kbdhook;
+#[cfg(feature = "desktop")]
+pub mod letters;
 pub mod live;
 #[cfg(feature = "desktop")]
 pub mod local_asr;
@@ -34,6 +36,8 @@ pub mod shortcuts;
 pub mod tray;
 #[cfg(feature = "desktop")]
 pub mod typing_sound;
+#[cfg(feature = "desktop")]
+pub mod uia;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

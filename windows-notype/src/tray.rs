@@ -18,6 +18,7 @@ pub type Waker = Arc<dyn Fn() + Send + Sync>;
 pub enum Action {
     Open,
     Typewriter,
+    MiniTypewriter,
     Toggle,
     Cancel,
     Quit,
@@ -38,6 +39,7 @@ impl Tray {
         for (label, action) in [
             ("Open Notype", Action::Open),
             ("Open Typewriter", Action::Typewriter),
+            ("Show Mini Typewriter", Action::MiniTypewriter),
             ("Start / stop dictation", Action::Toggle),
             ("Cancel dictation", Action::Cancel),
             ("Quit Notype", Action::Quit),

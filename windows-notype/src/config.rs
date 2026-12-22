@@ -43,6 +43,31 @@ pub struct Config {
     /// When the cloud provider fails (rate limit, network), transcribe with
     /// the on-device whisper.cpp model instead, once it has been downloaded.
     pub local_fallback: bool,
+    /// Paste into the window/field that was focused when recording started,
+    /// rather than whatever happens to have focus when the text is ready.
+    /// Off by default, matching the macOS opt-in.
+    pub insert_original_field: bool,
+    /// Send the focused app's name, window title and field name to the
+    /// cleanup provider as extra context. Off by default: it discloses
+    /// which app and window you dictated into.
+    pub context_aware: bool,
+    /// Edit Mode: when no source text is pasted manually, use the text that
+    /// was selected in the target app at the moment recording started.
+    pub edit_selection: bool,
+    /// Keep the dictated text on the clipboard after an automatic paste
+    /// instead of restoring the previous clipboard contents.
+    pub preserve_clipboard: bool,
+    pub frosted_glass: bool,
+    /// Launch Notype when you sign in to Windows.
+    pub launch_at_login: bool,
+    /// Play a short alert sound on errors and cancellations.
+    pub alert_sounds: bool,
+    /// Keep a Bluetooth (Hands-Free) microphone warmed up so the first
+    /// recording is not clipped.
+    pub keep_bluetooth_mic_ready: bool,
+    /// Lock a recording when you double-tap the hold shortcut, so you do
+    /// not have to keep holding the key.
+    pub double_tap_to_toggle: bool,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -70,6 +95,15 @@ impl Default for Config {
             typing_sound: true,
             shortcuts_enabled: true,
             local_fallback: true,
+            insert_original_field: false,
+            context_aware: false,
+            edit_selection: false,
+            preserve_clipboard: false,
+            frosted_glass: false,
+            launch_at_login: false,
+            alert_sounds: false,
+            keep_bluetooth_mic_ready: true,
+            double_tap_to_toggle: false,
         }
     }
 }

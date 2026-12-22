@@ -51,6 +51,12 @@ mod imp {
     const VK_SHIFT: i32 = 0x10;
     const VK_CONTROL: i32 = 0x11;
     const VK_MENU: i32 = 0x12;
+    const VK_LSHIFT: i32 = 0xA0;
+    const VK_RSHIFT: i32 = 0xA1;
+    const VK_LCONTROL: i32 = 0xA2;
+    const VK_RCONTROL: i32 = 0xA3;
+    const VK_LMENU: i32 = 0xA4;
+    const VK_RMENU: i32 = 0xA5;
 
     #[repr(C)]
     struct Msg {
@@ -93,10 +99,10 @@ mod imp {
     }
     static SHARED: OnceLock<Mutex<Shared>> = OnceLock::new();
 
-    fn modifier_down(vk: i32) -> bool {
-        // High bit set = key currently down.
-        (unsafe { GetAsyncKeyState(vk) }) < 0
-    }
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static CTRL_DOWN: AtomicBool = AtomicBool::new(false);
+    static ALT_DOWN: AtomicBool = AtomicBool::new(false);
+    static SHIFT_DOWN: AtomicBool = AtomicBool::new(false);
 
     unsafe extern "system" fn hook_proc(code: i32, wparam: usize, lparam: isize) -> isize {
         if code < 0 || lparam == 0 {
@@ -115,13 +121,30 @@ mod imp {
             return CallNextHookEx(0, code, wparam, lparam);
         };
         let kb = &*(lparam as *const KbdLlHookStruct);
+        // Track modifier state ourselves: GetAsyncKeyState is unreliable
+        // from the hook thread, so remember which modifiers are held.
+
         let raw = RawKey {
             vk: kb.vk_code,
-            ctrl: modifier_down(VK_CONTROL),
-            alt: modifier_down(VK_MENU),
-            shift: modifier_down(VK_SHIFT),
+            ctrl: CTRL_DOWN.load(Ordering::SeqCst),
+            alt: ALT_DOWN.load(Ordering::SeqCst),
+            shift: SHIFT_DOWN.load(Ordering::SeqCst),
             down,
         };
+        if kb.vk_code == 0x20 && down {
+            crate::diag::event(&format!(
+                "space down: ctrl={} alt={} shift={} (hold requires c{}a{}s{}, toggle requires c{}a{}s{})",
+                raw.ctrl,
+                raw.alt,
+                raw.shift,
+                state.hold.ctrl,
+                state.hold.alt,
+                state.hold.shift,
+                state.toggle.ctrl,
+                state.toggle.alt,
+                state.toggle.shift,
+            ));
+        }
         let (events, swallow) = classify(&state.hold, &state.toggle, &raw);
         if !events.is_empty() {
             if let Ok(mut queue) = state.sink.lock() {

@@ -23,7 +23,7 @@ pub struct Recorder {
     frames: Arc<AtomicUsize>,
 }
 impl Recorder {
-    pub fn start(name: &str) -> Result<Self> {
+    pub fn start(name: &str, warm_bluetooth: bool) -> Result<Self> {
         let host = cpal::default_host();
         // Pick the microphone fresh on every start: use the saved device when
         // it is present, otherwise fall back to the current default input
@@ -106,9 +106,10 @@ impl Recorder {
         // Bluetooth headsets wake their hands-free link slowly, so the first
         // word is often clipped. Warm the link up and drop that audio, like
         // the macOS Bluetooth warm-up. Wired and built-in mics start at once.
-        if device_name_lower.contains("bluetooth")
-            || device_name_lower.contains("hands-free")
-            || device_name_lower.contains("handsfree")
+        if warm_bluetooth
+            && (device_name_lower.contains("bluetooth")
+                || device_name_lower.contains("hands-free")
+                || device_name_lower.contains("handsfree"))
         {
             std::thread::sleep(std::time::Duration::from_millis(400));
             let _ = recorder.take_samples();

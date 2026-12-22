@@ -25,7 +25,11 @@ use crate::{Error, Result};
 /// clipboard text when it is safe to do so. Blocking (sleeps briefly for
 /// the target app to consume the paste); call from a worker thread.
 pub fn paste(text: &str) -> Result<()> {
-    imp::paste(text)
+    imp::paste(text, false)
+}
+
+pub fn paste_preserve(text: &str, preserve: bool) -> Result<()> {
+    imp::paste(text, preserve)
 }
 
 /// Explicit Copy: put `text` on the clipboard and leave it there.
@@ -123,7 +127,14 @@ mod imp {
         send_key(VK_CONTROL, true);
     }
 
-    pub fn paste(text: &str) -> Result<()> {
+    pub fn paste(text: &str, preserve: bool) -> Result<()> {
+        // Never send dictated text into a password field, whatever path
+        // asked for the paste.
+        if crate::uia::password_field_focused() {
+            return Err(Error::Invalid(
+                "A password field is focused — paste skipped for safety.",
+            ));
+        }
         let mut clipboard = arboard::Clipboard::new().map_err(|_| {
             Error::Invalid("Clipboard is unavailable, so automatic insertion was skipped.")
         })?;
@@ -133,15 +144,18 @@ mod imp {
         })?;
         send_ctrl_v();
         std::thread::sleep(Duration::from_millis(600));
-        // Restore only if nothing else replaced the clipboard meanwhile.
-        if let Ok(current) = clipboard.get_text() {
-            if current == text {
-                match &previous {
-                    Some(old) => {
-                        let _ = clipboard.set_text(old.clone());
-                    }
-                    None => {
-                        let _ = clipboard.clear();
+        // Restore the previous clipboard unless the user asked to keep the
+        // dictated text on it.
+        if !preserve {
+            if let Ok(current) = clipboard.get_text() {
+                if current == text {
+                    match &previous {
+                        Some(old) => {
+                            let _ = clipboard.set_text(old.clone());
+                        }
+                        None => {
+                            let _ = clipboard.clear();
+                        }
                     }
                 }
             }
@@ -162,7 +176,7 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     use super::{Error, Result};
-    pub fn paste(_text: &str) -> Result<()> {
+    pub fn paste(_text: &str, _preserve: bool) -> Result<()> {
         Err(Error::Invalid(
             "Automatic insertion is only supported on Windows.",
         ))

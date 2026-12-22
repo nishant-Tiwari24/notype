@@ -6,7 +6,7 @@ working development implementation, **not a production release candidate**:
 background tray operation, WASAPI recording, global hold/toggle shortcuts and
 opt-in paste insertion are implemented, but hardware/provider verification on
 real Windows machines is still pending. See
-[STATUS](../docs/windows-notype/STATUS.md) for release blockers.
+[STATUS](../docs/windows/STATUS.md) for release blockers.
 
 ## Build
 
@@ -15,7 +15,7 @@ on first build, network access to crates.io. No C++ build tools are required
 beyond the MSVC targeting pack that ships with Visual Studio Build Tools or
 the `rustup` MSVC toolchain host.
 
-From `windows-notype/:
+From `windows/`:
 
 ```powershell
 cargo build --release
@@ -75,10 +75,10 @@ optional context box is spelling reference only — it is sent as untrusted
 data, never as instructions, and nothing is screenshotted or read from other
 apps.
 
-[Architecture](../docs/windows-notype/ARCHITECTURE.md) ·
-[Status and release blockers](../docs/windows-notype/STATUS.md) ·
-[Installation](../docs/windows-notype/INSTALLATION.md) ·
-[Development](../docs/windows-notype/DEVELOPMENT.md) ·
-[Privacy](../docs/windows-notype/PRIVACY.md) ·
-[Testing](../docs/windows-notype/TESTING.md) ·
-[Feature parity](../docs/windows-notype/FEATURE_PARITY.md)
+[Architecture](../docs/windows/ARCHITECTURE.md) ·
+[Status and release blockers](../docs/windows/STATUS.md) ·
+[Installation](../docs/windows/INSTALLATION.md) ·
+[Development](../docs/windows/DEVELOPMENT.md) ·
+[Privacy](../docs/windows/PRIVACY.md) ·
+[Testing](../docs/windows/TESTING.md) ·
+[Feature parity](../docs/windows/FEATURE_PARITY.md)

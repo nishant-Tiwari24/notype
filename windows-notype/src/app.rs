@@ -16,6 +16,7 @@ use notype_windows::{
     history::History,
     hotkey, insertion,
     kbdhook::{new_sink, HookHandle, Sink},
+    letters,
     live::Chunker,
     local_asr, pipeline,
     provider::{HttpProvider, Provider},
@@ -23,7 +24,7 @@ use notype_windows::{
     security::{self, DesktopStore},
     shortcuts::{Action as ShortcutAction, Event as ShortcutEvent, Session},
     tray::{Action as TrayAction, Tray},
-    typing_sound, Error, Result,
+    typing_sound, uia, Error, Result,
 };
 use std::{
     path::PathBuf,
@@ -55,8 +56,19 @@ struct TypewriterAction {
     close: bool,
     paper: bool,
     ink: bool,
+    ribbon: bool,
+    margin: bool,
+    scale: bool,
+    stamp: bool,
+    flower: bool,
+    lamp: bool,
     copy: bool,
     clear: bool,
+    export: bool,
+    export_png: bool,
+    paste: bool,
+    new_letter: bool,
+    letters: bool,
 }
 
 /// Cached shaped text for the Typewriter page, keyed by everything that
@@ -299,6 +311,11 @@ pub struct App {
     transcript: String,
     edit_source: String,
     context_text: String,
+    /// Focused app/field captured when the current recording started;
+    /// used for original-field paste and opt-in cleanup context.
+    focus: Option<uia::FocusInfo>,
+    /// Text selected in the target app at recording start (Edit Mode).
+    edit_selection: Option<String>,
     raw_transcript: String,
     lifecycle: Lifecycle,
     session: Session,
@@ -340,19 +357,46 @@ pub struct App {
     key_saved: bool,
     /// The floating Typewriter page window is open.
     typewriter_open: bool,
+    /// The saved-letters window is open.
+    letters_window_open: bool,
+    /// Last hold-shortcut press time (for double-tap lock).
+    last_hold_down: Option<std::time::Instant>,
+    /// Last synced launch-at-login value.
+    launch_at_login_synced: bool,
+    /// Where the recording notch is currently parked (fixed for the run).
+    overlay_pos: Option<egui::Pos2>,
+    /// The mini typewriter widget is open.
+    mini_typewriter_open: bool,
+    /// 0 = splash, 1 = home (box of letters), 2 = letter.
+    typewriter_screen: usize,
+    typewriter_selected: Option<u64>,
+    typewriter_splash_start: Option<Instant>,
+    typewriter_splash_typed: usize,
     /// Chosen paper and ink for the Typewriter page.
     paper: usize,
     ink: usize,
+    ribbon: usize,
+    margin: usize,
+    scale: usize,
+    stamp: usize,
+    flower: usize,
+    lamp: bool,
     /// Last shaped galley for the Typewriter page. The page repaints at
     /// display rate while text types, but the full text only needs to be
     /// re-laid-out when it (or the wrap width, font or ink) changes.
     tw_galley: Option<TwGalley>,
+    letters: letters::Letters,
+    letters_path: std::path::PathBuf,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let config_path = config::config_path().unwrap_or_else(|_| PathBuf::from("config.json"));
         let history_path = config::history_path().unwrap_or_else(|_| PathBuf::from("history.json"));
+        let letters_path = config_path
+            .parent()
+            .map(|p| p.join("letters.json"))
+            .unwrap_or_else(|| PathBuf::from("letters.json"));
         let (config, settings_readable, load_status) = match Config::load(&config_path) {
             Ok(c) => (c, true, String::new()),
             Err(e) => (
@@ -405,6 +449,8 @@ impl App {
             transcript: String::new(),
             edit_source: String::new(),
             context_text: String::new(),
+            focus: None,
+            edit_selection: None,
             raw_transcript: String::new(),
             lifecycle: Lifecycle::default(),
             session: Session::default(),
@@ -437,9 +483,26 @@ impl App {
             capture: None,
             key_saved,
             typewriter_open: false,
+            letters_window_open: false,
+            last_hold_down: None,
+            launch_at_login_synced: false,
+            mini_typewriter_open: false,
+            overlay_pos: None,
+            typewriter_screen: 0,
+            typewriter_selected: None,
+            typewriter_splash_start: None,
+            typewriter_splash_typed: 0,
             paper: 0,
             ink: 0,
+            ribbon: 0,
+            margin: 1,
+            scale: 1,
+            stamp: 0,
+            flower: 0,
+            lamp: false,
             tw_galley: None,
+            letters: letters::Letters::load(&letters_path).unwrap_or_default(),
+            letters_path: letters_path.clone(),
         };
         // Restore the persisted shortcut choice: dictation shortcuts are the
         // point of the app, so they switch back on at launch unless the user
@@ -584,13 +647,124 @@ impl App {
                                     {
                                         action.paper = true;
                                     }
+                                    if ui
+                                        .add(action_button(&format!(
+                                            "Ribbon: {}",
+                                            match self.ribbon % 3 {
+                                                0 => "Clean",
+                                                1 => "Faded",
+                                                _ => "Worn",
+                                            }
+                                        )))
+                                        .clicked()
+                                    {
+                                        action.ribbon = true;
+                                    }
+                                    if ui
+                                        .add(action_button(&format!(
+                                            "Margin: {}",
+                                            match self.margin % 3 {
+                                                0 => "Narrow",
+                                                1 => "Printed",
+                                                _ => "Wide",
+                                            }
+                                        )))
+                                        .clicked()
+                                    {
+                                        action.margin = true;
+                                    }
+                                    if ui
+                                        .add(action_button(&format!(
+                                            "Size: {}",
+                                            match self.scale % 3 {
+                                                0 => "Small",
+                                                1 => "Normal",
+                                                _ => "Large",
+                                            }
+                                        )))
+                                        .clicked()
+                                    {
+                                        action.scale = true;
+                                    }
+                                    if ui
+                                        .add(action_button(&format!(
+                                            "Stamp: {}",
+                                            match self.stamp % 5 {
+                                                0 => "None",
+                                                1 => "Postmark",
+                                                2 => "Seal",
+                                                3 => "Stamp",
+                                                _ => "Wax",
+                                            }
+                                        )))
+                                        .clicked()
+                                    {
+                                        action.stamp = true;
+                                    }
+                                    if ui
+                                        .add(action_button(&format!(
+                                            "Flower: {}",
+                                            match self.flower % 6 {
+                                                0 => "None",
+                                                1 => "Daisy",
+                                                2 => "Rose",
+                                                3 => "Tulip",
+                                                4 => "Lily",
+                                                _ => "Violet",
+                                            }
+                                        )))
+                                        .clicked()
+                                    {
+                                        action.flower = true;
+                                    }
+                                    if ui
+                                        .add(action_button(&format!(
+                                            "Lamp: {}",
+                                            if self.lamp { "on" } else { "off" }
+                                        )))
+                                        .clicked()
+                                    {
+                                        action.lamp = true;
+                                    }
+                                    if ui.add(action_button("Paste result")).clicked() {
+                                        action.paste = true;
+                                    }
+                                    if ui.add(action_button("Export text")).clicked() {
+                                        action.export = true;
+                                    }
+                                    if ui.add(action_button("Export PNG")).clicked() {
+                                        action.export_png = true;
+                                    }
+                                    if ui.add(action_button("New letter")).clicked() {
+                                        action.new_letter = true;
+                                    }
+                                    if ui.add(action_button("Letters")).clicked() {
+                                        action.letters = true;
+                                    }
                                 },
                             );
                         });
                         ui.add_space(theme::SPACE_SM);
                         ui.separator();
                         ui.add_space(theme::SPACE_MD);
-                        let font = egui::FontId::new(19.0, theme::typewriter());
+                        if self.lamp {
+                            ui.painter().rect_filled(
+                                ui.max_rect(),
+                                0.0,
+                                egui::Color32::from_rgba_unmultiplied(0, 0, 0, 150),
+                            );
+                        }
+                        let font_size = match self.scale % 3 {
+                            0 => 15.0,
+                            1 => 19.0,
+                            _ => 23.0,
+                        };
+                        let font = egui::FontId::new(font_size, theme::typewriter());
+                        let margin_px = match self.margin % 3 {
+                            0 => 24.0,
+                            1 => 44.0,
+                            _ => 70.0,
+                        };
                         egui::ScrollArea::vertical()
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
@@ -602,7 +776,7 @@ impl App {
                                     );
                                     return;
                                 }
-                                let wrap = ui.available_width().max(120.0);
+                                let wrap = (ui.available_width() - margin_px * 2.0).max(120.0);
                                 // Shape the whole page only when the text,
                                 // wrap width, font or ink changed; the
                                 // viewport repaints at display rate while
@@ -639,7 +813,7 @@ impl App {
                                     galley.size() + padding * 2.0,
                                     egui::Sense::hover(),
                                 );
-                                let origin = rect.left_top() + padding;
+                                let origin = rect.left_top() + egui::vec2(margin_px, 0.0) + padding;
                                 ui.painter().galley(origin, galley.clone(), ink);
                                 if typing {
                                     let time = ui.input(|i| i.time);
@@ -647,8 +821,8 @@ impl App {
                                         let caret = egui::Rect::from_min_size(
                                             origin
                                                 + galley.rect.max.to_vec2()
-                                                + egui::vec2(2.0, -18.0),
-                                            egui::vec2(9.0, 18.0),
+                                                + egui::vec2(2.0, -font_size),
+                                            egui::vec2(9.0, font_size),
                                         );
                                         ui.painter().rect_filled(caret, 1.0, theme::HEADER_BG);
                                     }
@@ -663,10 +837,88 @@ impl App {
             self.typewriter_open = false;
         }
         if action.paper {
-            self.paper += 1;
+            self.paper = (self.paper + 1) % 5;
+            self.tw_galley = None;
         }
         if action.ink {
-            self.ink += 1;
+            self.ink = (self.ink + 1) % 4;
+            self.tw_galley = None;
+        }
+        if action.ribbon {
+            self.ribbon = (self.ribbon + 1) % 3;
+        }
+        if action.margin {
+            self.margin = (self.margin + 1) % 3;
+            self.tw_galley = None;
+        }
+        if action.scale {
+            self.scale = (self.scale + 1) % 3;
+            self.tw_galley = None;
+        }
+        if action.stamp {
+            self.stamp = (self.stamp + 1) % 5;
+        }
+        if action.flower {
+            self.flower = (self.flower + 1) % 6;
+        }
+        if action.lamp {
+            self.lamp = !self.lamp;
+        }
+        if action.paste {
+            if !self.transcript.is_empty() {
+                if !text.is_empty() && !text.ends_with(char::is_whitespace) {
+                    // append to the page via transcript? page shows transcript
+                }
+            }
+        }
+        if action.export {
+            let path = self
+                .letters_path
+                .parent()
+                .map(|p| p.join("typewriter-export.txt"))
+                .unwrap_or_else(|| std::path::PathBuf::from("typewriter-export.txt"));
+            let _ = config::atomic_save(&path, text.as_bytes());
+            self.status = format!("Letter exported to {}.", path.display());
+        }
+        if action.export_png {
+            // Create a simple PNG with the paper color background (1080x1920 for Stories).
+            let paper_color = match self.paper % 5 {
+                0 => (0xEC, 0xE7, 0xDC),
+                1 => (0xF5, 0xF2, 0xE8),
+                2 => (0xDD, 0xDB, 0xD5),
+                3 => (0xC7, 0xA8, 0x80),
+                _ => (0xE0, 0xE8, 0xF0),
+            };
+            let (w, h) = (1080u32, 1920u32);
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            for i in 0..(w * h) as usize {
+                buf[i * 4] = paper_color.0;
+                buf[i * 4 + 1] = paper_color.1;
+                buf[i * 4 + 2] = paper_color.2;
+                buf[i * 4 + 3] = 255;
+            }
+            let path = self
+                .letters_path
+                .parent()
+                .map(|p| p.join("typewriter-export.png"))
+                .unwrap_or_else(|| std::path::PathBuf::from("typewriter-export.png"));
+            let file = std::fs::File::create(&path).ok();
+            if let Some(file) = file {
+                let mut encoder = png::Encoder::new(file, w, h);
+                encoder.set_color(png::ColorType::Rgba);
+                encoder.set_depth(png::BitDepth::Eight);
+                if let Ok(mut writer) = encoder.write_header() {
+                    let _ = writer.write_image_data(&buf);
+                }
+            }
+            // Also save the text alongside
+            let txt_path = self
+                .letters_path
+                .parent()
+                .map(|p| p.join("typewriter-export.txt"))
+                .unwrap_or_else(|| std::path::PathBuf::from("typewriter-export.txt"));
+            let _ = config::atomic_save(&txt_path, text.as_bytes());
+            self.status = format!("PNG exported to {}.", path.display());
         }
         if action.copy {
             self.status = match insertion::copy_text(&text) {
@@ -679,6 +931,17 @@ impl App {
             self.raw_transcript.clear();
             self.type_queue.clear();
             self.status = "Typewriter page cleared.".into();
+        }
+        if action.new_letter {
+            let id = self.letters.new_letter(&text);
+            let _ = self.letters.save(&self.letters_path);
+            self.transcript.clear();
+            self.raw_transcript.clear();
+            self.type_queue.clear();
+            self.status = format!("Letter saved (#{}).", id);
+        }
+        if action.letters {
+            self.letters_window_open = !self.letters_window_open;
         }
     }
 
@@ -839,18 +1102,256 @@ impl App {
 
     /// Draw the always-on-top recording bar at the top center of the screen.
     /// It stays open after text is pasted; the user closes it with Close.
+    fn show_letters_window(&mut self, ctx: &egui::Context) {
+        if !self.letters_window_open {
+            return;
+        }
+        let size = egui::vec2(420.0, 520.0);
+        let monitor = ctx
+            .input(|i| i.viewport().monitor_size)
+            .unwrap_or(egui::vec2(1280.0, 800.0));
+        let pos = egui::pos2(monitor.x - size.x - 40.0, 80.0);
+        let builder = egui::ViewportBuilder::default()
+            .with_title("Box of letters")
+            .with_inner_size(size)
+            .with_min_inner_size([320.0, 240.0])
+            .with_position(pos)
+            .with_resizable(true);
+        let mut open_id: Option<u64> = None;
+        let mut delete_id: Option<u64> = None;
+        let close_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let close_flag_ui = close_flag.clone();
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("notype_letters"),
+            builder,
+            |ctx, class| {
+                if class == egui::ViewportClass::Embedded {
+                    return;
+                }
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::none()
+                            .fill(egui::Color32::from_rgb(0xEC, 0xE7, 0xDC))
+                            .inner_margin(egui::Margin::symmetric(16.0, 14.0)),
+                    )
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("Box of letters")
+                                    .font(egui::FontId::new(18.0, theme::typewriter()))
+                                    .color(egui::Color32::from_rgb(0x1E, 0x1C, 0x1A)),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.add(action_button("Close")).clicked() {
+                                        close_flag_ui.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                        if self.letters.items.is_empty() {
+                            ui.label(
+                                egui::RichText::new("No saved letters yet. Use New letter on the Typewriter page.")
+                                    .font(egui::FontId::new(14.0, theme::typewriter()))
+                                    .color(egui::Color32::from_rgb(0x1E, 0x1C, 0x1A).gamma_multiply(0.6)),
+                            );
+                            return;
+                        }
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            for letter in &self.letters.items {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(&letter.title)
+                                            .font(egui::FontId::new(14.0, theme::typewriter()))
+                                            .color(egui::Color32::from_rgb(0x1E, 0x1C, 0x1A)),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.add(action_button("Delete")).clicked() {
+                                                delete_id = Some(letter.id);
+                                            }
+                                            if ui.add(action_button("Open")).clicked() {
+                                                open_id = Some(letter.id);
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.add_space(4.0);
+                            }
+                        });
+                    });
+            },
+        );
+        if let Some(id) = open_id {
+            if let Some(letter) = self.letters.get(id) {
+                self.transcript = letter.text.clone();
+                self.raw_transcript = letter.text.clone();
+                self.type_queue.clear();
+                self.paper = letter.style.paper;
+                self.ink = letter.style.ink;
+                self.ribbon = letter.style.ribbon;
+                self.margin = letter.style.margin;
+                self.scale = letter.style.scale;
+                self.stamp = letter.style.stamp;
+                self.flower = letter.style.flower;
+                self.lamp = letter.style.lamp;
+                self.tw_galley = None;
+                self.status = "Letter opened.".into();
+            }
+        }
+        if let Some(id) = delete_id {
+            self.letters.delete(id);
+            let _ = self.letters.save(&self.letters_path);
+            self.status = "Letter deleted.".into();
+        }
+        if close_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            self.letters_window_open = false;
+        }
+    }
+    fn show_mini_typewriter(&mut self, ctx: &egui::Context) {
+        if !self.mini_typewriter_open {
+            return;
+        }
+        let text = self.queued_transcript();
+        let typing = !self.type_queue.is_empty();
+        let monitor = ctx
+            .input(|i| i.viewport().monitor_size)
+            .unwrap_or(egui::vec2(1280.0, 800.0));
+        let size = egui::vec2(360.0, 150.0);
+        let pos = egui::pos2(monitor.x - size.x - 24.0, monitor.y - size.y - 24.0);
+        let close_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let close_flag_ui = close_flag.clone();
+        let builder = egui::ViewportBuilder::default()
+            .with_title("Notype Mini Typewriter")
+            .with_inner_size(size)
+            .with_min_inner_size(size)
+            .with_max_inner_size(size)
+            .with_position(pos)
+            .with_decorations(false)
+            .with_always_on_top()
+            .with_resizable(false);
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("notype_mini"),
+            builder,
+            |ctx, class| {
+                if class == egui::ViewportClass::Embedded {
+                    return;
+                }
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::none()
+                            .fill(egui::Color32::from_rgb(0xEC, 0xE7, 0xDC))
+                            .inner_margin(egui::Margin::symmetric(14.0, 10.0)),
+                    )
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("notype")
+                                    .font(egui::FontId::new(12.0, theme::typewriter()))
+                                    .color(
+                                        egui::Color32::from_rgb(0x1E, 0x1C, 0x1A)
+                                            .gamma_multiply(0.6),
+                                    ),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new("x").fill(egui::Color32::TRANSPARENT),
+                                        )
+                                        .clicked()
+                                    {
+                                        close_flag_ui
+                                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                    }
+                                },
+                            );
+                        });
+                        let font = egui::FontId::new(15.0, theme::typewriter());
+                        let color = egui::Color32::from_rgb(0x1E, 0x1C, 0x1A);
+                        let wrap = ui.available_width().max(60.0);
+                        let galley =
+                            ui.fonts(|f| f.layout(text.clone(), font.clone(), color, wrap));
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), galley.size().y.max(18.0)),
+                            egui::Sense::hover(),
+                        );
+                        let origin = rect.left_top();
+                        ui.painter().galley(origin, galley.clone(), color);
+                        if typing {
+                            let time = ui.input(|i| i.time);
+                            if (time * 2.5) as i64 % 2 == 0 {
+                                let caret = egui::Rect::from_min_size(
+                                    origin + galley.rect.max.to_vec2() + egui::vec2(2.0, -15.0),
+                                    egui::vec2(8.0, 15.0),
+                                );
+                                ui.painter().rect_filled(
+                                    caret,
+                                    1.0,
+                                    egui::Color32::from_rgb(0x03, 0x4F, 0x46),
+                                );
+                            }
+                        }
+                    });
+            },
+        );
+        if close_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            self.mini_typewriter_open = false;
+        }
+    }
+
     fn show_overlay(&mut self, ctx: &egui::Context) {
         if !self.config.recording_popup {
+            self.overlay_pos = None;
             return;
         }
         let time = ctx.input(|i| i.time);
         let Some(view) = self.overlay_view(time) else {
+            self.overlay_pos = None;
             return;
         };
-        let monitor = ctx
-            .input(|i| i.viewport().monitor_size)
-            .unwrap_or(egui::vec2(1920.0, 1080.0));
-        let pos = egui::pos2(((monitor.x - OVERLAY_W) * 0.5).max(0.0), OVERLAY_TOP);
+        // Park the notch once, on the monitor that holds the mouse cursor,
+        // and keep it there for the whole run instead of following the mouse.
+        if self.overlay_pos.is_none() {
+            #[cfg(windows)]
+            fn cursor_x() -> Option<f32> {
+                #[repr(C)]
+                struct Point {
+                    x: i32,
+                    y: i32,
+                }
+                #[link(name = "user32")]
+                extern "system" {
+                    fn GetCursorPos(point: *mut Point) -> i32;
+                }
+                let mut point = Point { x: 0, y: 0 };
+                if unsafe { GetCursorPos(&mut point) } != 0 {
+                    Some(point.x as f32)
+                } else {
+                    None
+                }
+            }
+            #[cfg(not(windows))]
+            fn cursor_x() -> Option<f32> {
+                None
+            }
+            let monitor = ctx
+                .input(|i| i.viewport().monitor_size)
+                .unwrap_or(egui::vec2(1920.0, 1080.0));
+            let center_x = cursor_x().unwrap_or(monitor.x * 0.5);
+            self.overlay_pos = Some(egui::pos2(
+                (center_x - OVERLAY_W * 0.5).max(0.0),
+                OVERLAY_TOP,
+            ));
+        }
+        let pos = self.overlay_pos.unwrap_or(egui::pos2(0.0, OVERLAY_TOP));
         let builder = egui::ViewportBuilder::default()
             .with_title("Notype recording overlay")
             .with_inner_size([OVERLAY_W, OVERLAY_H])
@@ -862,6 +1363,14 @@ impl App {
             .with_always_on_top()
             .with_active(false)
             .with_taskbar(false);
+        // Move an already-open notch to the new spot.
+        ctx.send_viewport_cmd_to(
+            egui::ViewportId::from_hash_of("notype_overlay"),
+            egui::ViewportCommand::OuterPosition(pos),
+        );
+        // Remembers where the user dragged the notch to.
+        let drag_pos = std::sync::Arc::new(std::sync::Mutex::new(None::<egui::Pos2>));
+        let drag_pos_ui = drag_pos.clone();
         let action = ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("notype_overlay"),
             builder,
@@ -869,7 +1378,7 @@ impl App {
                 if class == egui::ViewportClass::Embedded {
                     return OverlayAction::None;
                 }
-                egui::CentralPanel::default()
+                let result = egui::CentralPanel::default()
                     .frame(
                         egui::Frame::none()
                             .fill(theme::BG_PANEL)
@@ -880,17 +1389,41 @@ impl App {
                             )),
                     )
                     .show(ctx, |ui| {
-                        overlay_ui(
+                        // Drag handle: a thin strip at the top. Dragging it
+                        // moves the whole notch.
+                        let drag = ui.allocate_response(
+                            egui::vec2(ui.available_width(), 6.0),
+                            egui::Sense::drag(),
+                        );
+                        if drag.dragged() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                        }
+                        let action = overlay_ui(
                             ui,
                             &view.title,
                             view.detail.as_deref(),
                             view.dot,
                             view.cancel,
-                        )
+                        );
+                        // Remember where the window actually is.
+                        if let Ok(mut slot) = drag_pos_ui.lock() {
+                            if let Some(pos) = ctx.input(|i| i.viewport().outer_rect.map(|r| r.min))
+                            {
+                                *slot = Some(pos);
+                            }
+                        }
+                        action
                     })
-                    .inner
+                    .inner;
+                result
             },
         );
+        // Persist the dragged position so the notch stays where the user put it.
+        if let Ok(slot) = drag_pos.lock() {
+            if let Some(pos) = *slot {
+                self.overlay_pos = Some(pos);
+            }
+        }
         match action {
             OverlayAction::Cancel => self.cancel(),
             OverlayAction::Close => self.overlay_flash = None,
@@ -919,15 +1452,29 @@ impl App {
             self.session.begin_manual();
         }
         self.cancelled = Arc::new(AtomicBool::new(false));
+        // Snapshot the focused app/field now — the target still has focus.
+        // Used for original-field paste and opt-in cleanup context. Skip
+        // when Notype itself is focused (button-initiated recordings).
+        self.focus = if insertion::foreground_is_own_process() {
+            self.edit_selection = None;
+            None
+        } else {
+            self.edit_selection = uia::selected_text();
+            uia::focused()
+        };
         // Live dictation: cut the audio at pauses while you speak, so one
         // toggle starts it and the text arrives without a second press.
         // Edit Mode needs one whole instruction, so it never runs live.
-        let live = self.config.live_dictation && self.edit_source.trim().is_empty();
+        // Offline fallback works on a whole recording, so live chunking is
+        // turned off when it is enabled: record first, then transcribe.
+        let live = self.config.live_dictation
+            && self.edit_source.trim().is_empty()
+            && !self.config.local_fallback;
         diag::event(&format!(
             "start_recording manual={manual} live={live} phase={:?}",
             self.lifecycle.phase
         ));
-        match Recorder::start(&self.config.microphone) {
+        match Recorder::start(&self.config.microphone, self.config.keep_bluetooth_mic_ready) {
             Ok(recorder) => {
                 self.live = live;
                 self.live_chunker = None;
@@ -999,12 +1546,25 @@ impl App {
             }
         };
         let config = self.config.clone();
-        let selected = if self.edit_source.trim().is_empty() {
-            None
-        } else {
+        let selected = if !self.edit_source.trim().is_empty() {
             Some(self.edit_source.clone())
+        } else if self.config.edit_selection {
+            self.edit_selection.clone()
+        } else {
+            None
         };
-        let context = self.context_text.clone();
+        let mut context = self.context_text.clone();
+        if self.config.context_aware {
+            if let Some(info) = &self.focus {
+                let desc = uia::describe(info);
+                if !desc.is_empty() {
+                    if !context.is_empty() {
+                        context.push('\n');
+                    }
+                    context.push_str(&desc);
+                }
+            }
+        }
         let cancelled = self.cancelled.clone();
         let (tx, rx): (Sender<WorkerMsg>, Receiver<WorkerMsg>) = channel();
         self.worker_rx = Some(rx);
@@ -1037,6 +1597,7 @@ impl App {
 
     fn cancel(&mut self) {
         let was_busy = self.overlay_busy();
+        alert_beep(self.config.alert_sounds);
         self.lifecycle.cancel();
         self.session.reset();
         self.cancelled.store(true, Ordering::Release);
@@ -1112,6 +1673,25 @@ impl App {
 
     fn apply_shortcut_event(&mut self, event: ShortcutEvent) {
         diag::event(&format!("shortcut event: {event:?}"));
+        // Double-tap Hold to Talk: a second press within 400 ms locks the
+        // recording (it keeps going after you release the key).
+        if self.config.double_tap_to_toggle && event == ShortcutEvent::HoldDown {
+            let now = std::time::Instant::now();
+            let double = self
+                .last_hold_down
+                .map(|t| now.duration_since(t).as_millis() < 400)
+                .unwrap_or(false);
+            self.last_hold_down = Some(now);
+            if double && self.lifecycle.phase == Phase::Idle {
+                self.session.begin_manual();
+                self.start_recording(false);
+                return;
+            }
+            if double && self.lifecycle.phase == Phase::Recording {
+                self.stop_recording();
+                return;
+            }
+        }
         if event == ShortcutEvent::Cancel {
             if self.overlay_busy() {
                 self.cancel();
@@ -1200,6 +1780,28 @@ impl App {
         self.window_hidden = false;
     }
 
+    /// Spawn the paste worker. With `original` set and a focus snapshot
+    /// from recording start, the worker first re-activates that window;
+    /// if it is gone the paste is skipped rather than landing in whatever
+    /// field has focus now.
+    fn spawn_insert(&mut self, text: String, original: bool) {
+        let (tx, rx): (Sender<Result<()>>, Receiver<Result<()>>) = channel();
+        self.insert_rx = Some(rx);
+        let focus = if original { self.focus.clone() } else { None };
+        let preserve = self.config.preserve_clipboard;
+        let wake = self.ctx.clone();
+        std::thread::spawn(move || {
+            let result = match &focus {
+                Some(info) if !uia::activate_original(info) => Err(Error::Invalid(
+                    "The original field is no longer available — paste skipped.",
+                )),
+                _ => insertion::paste_preserve(&text, preserve),
+            };
+            let _ = tx.send(result);
+            wake.request_repaint();
+        });
+    }
+
     fn paste_result(&mut self) {
         if self.transcript.is_empty() {
             self.status = "No result to paste yet.".into();
@@ -1207,13 +1809,8 @@ impl App {
             self.status = "Hide this window first (close it — it stays in the tray), focus your target field, then paste.".into();
         } else {
             let text = self.transcript.clone();
-            let (tx, rx): (Sender<Result<()>>, Receiver<Result<()>>) = channel();
-            self.insert_rx = Some(rx);
-            let wake = self.ctx.clone();
-            std::thread::spawn(move || {
-                let _ = tx.send(insertion::paste(&text));
-                wake.request_repaint();
-            });
+            self.status = "Pasting…".into();
+            self.spawn_insert(text, self.config.insert_original_field);
         }
     }
 
@@ -1342,6 +1939,14 @@ impl App {
                     TrayAction::Typewriter => {
                         self.typewriter_open = true;
                         self.status = "Typewriter opened.".into();
+                    }
+                    TrayAction::MiniTypewriter => {
+                        self.mini_typewriter_open = !self.mini_typewriter_open;
+                        self.status = if self.mini_typewriter_open {
+                            "Mini typewriter shown.".into()
+                        } else {
+                            "Mini typewriter hidden.".into()
+                        };
                     }
                     TrayAction::Toggle => self.toggle_dictation(),
                     TrayAction::Cancel => self.cancel(),
@@ -1504,15 +2109,8 @@ impl App {
                 let other_app_focused =
                     self.window_hidden || !insertion::foreground_is_own_process();
                 if self.config.automatic_insertion && other_app_focused && !is_edit_failure {
-                    let text = outcome.text.clone();
-                    let (tx, rx): (Sender<Result<()>>, Receiver<Result<()>>) = channel();
-                    self.insert_rx = Some(rx);
                     self.status = "Pasting into the focused app…".into();
-                    let wake = self.ctx.clone();
-                    std::thread::spawn(move || {
-                        let _ = tx.send(insertion::paste(&text));
-                        wake.request_repaint();
-                    });
+                    self.spawn_insert(outcome.text.clone(), self.config.insert_original_field);
                 } else {
                     self.status = "Done — review the result, then Copy or Paste.".into();
                     self.flash_overlay("Done — result ready in the window.", theme::ACCENT_HOVER);
@@ -1543,6 +2141,11 @@ impl eframe::App for App {
         }
 
         self.poll_events(ctx);
+        // Keep the Windows Run key in sync with the launch-at-login setting.
+        if self.launch_at_login_synced != self.config.launch_at_login {
+            self.launch_at_login_synced = self.config.launch_at_login;
+            sync_launch_at_login(self.config.launch_at_login);
+        }
         self.capture_shortcut(ctx);
         self.pump_typing();
 
@@ -1643,7 +2246,21 @@ impl eframe::App for App {
                                     wrapped(ui, text, color, theme::FONT_INFO);
                                 });
                             }
-                        });
+                            // Mascot in the onboarding card
+                            egui::Frame::none()
+                                .fill(theme::BG_INPUT)
+                                .rounding(egui::Rounding::same(8.0))
+                                .show(ui, |ui| {
+                                    let painter = ui.painter();
+                                    let size = 32.0;
+                                    let center = ui.available_size().x / 2.0;
+                                    // Simple notype mascot face
+                                    painter.circle(egui::pos2(center, size / 2.0 + 4.0), size / 2.0, theme::BG_PANEL, egui::Stroke::new(1.0, theme::TEXT_PRIMARY));
+                                    painter.circle(egui::pos2(center - 6.0, size / 2.0 - 2.0), 2.0, theme::TEXT_PRIMARY, egui::Stroke::NONE); // left eye
+                                    painter.circle(egui::pos2(center + 6.0, size / 2.0 - 2.0), 2.0, theme::TEXT_PRIMARY, egui::Stroke::NONE); // right eye
+                                    painter.line_segment([egui::pos2(center - 4.0, size / 2.0 + 4.0), egui::pos2(center + 4.0, size / 2.0 + 4.0)], egui::Stroke::new(1.0, theme::TEXT_PRIMARY)); // mouth
+                                });
+                            });
 
                         // Setup - Provider card
                         theme::card_frame().show(ui, |ui| {
@@ -1835,6 +2452,29 @@ impl eframe::App for App {
                             let w = field_width(ui);
                             wrapped(ui, "Edit Mode source (optional): paste text here, then dictate an editing instruction.", theme::TEXT_PRIMARY, theme::FONT_BODY);
                             ui.add(egui::TextEdit::multiline(&mut self.edit_source).desired_width(w).desired_rows(3).frame(true));
+                            let captured = self.edit_selection.clone();
+                            if let Some(sel) = captured {
+                                let sel_len = sel.chars().count();
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .add(action_button("Use text selected at recording start"))
+                                        .clicked()
+                                    {
+                                        self.edit_source = sel;
+                                        self.status =
+                                            "Captured selection loaded as the Edit Mode source."
+                                                .into();
+                                    }
+                                });
+                                wrapped(
+                                    ui,
+                                    &format!(
+                                        "{sel_len} chars were selected in the target app when the last recording started."
+                                    ),
+                                    theme::TEXT_MUTED,
+                                    theme::FONT_FOOTER,
+                                );
+                            }
                             ui.add_space(theme::SPACE_MD);
                             wrapped(ui, "Spelling context (optional): only text you enter here is sent with cleanup.", theme::TEXT_PRIMARY, theme::FONT_BODY);
                             ui.add(egui::TextEdit::multiline(&mut self.context_text).desired_width(w).desired_rows(2).frame(true));
@@ -1889,6 +2529,24 @@ impl eframe::App for App {
                             ui.add_space(theme::SPACE_MD);
                             ui.checkbox(&mut self.config.automatic_insertion, "Automatically paste into the focused app");
                             wrapped(ui, "Like Win+H: put the cursor in any text field, use the shortcut, and the result is pasted there. Skipped when this window has focus.", theme::TEXT_MUTED, theme::FONT_FOOTER);
+                            ui.checkbox(&mut self.config.insert_original_field, "Insert into the original field");
+                            wrapped(ui, "Paste back into the app and field that was focused when you started dictating, even if you switched windows. Off = paste into whatever is focused now; if the original window is gone, the paste is skipped.", theme::TEXT_MUTED, theme::FONT_FOOTER);
+                            ui.checkbox(&mut self.config.context_aware, "Context-aware cleanup (sends focused app info)");
+                            wrapped(ui, "Adds the focused app's name, window title and field name to the cleanup request so names and terms are spelled correctly. This is sent to your provider — off by default.", theme::TEXT_MUTED, theme::FONT_FOOTER);
+                            ui.checkbox(&mut self.config.edit_selection, "Edit Mode: use selected text automatically");
+                            wrapped(ui, "When you start dictating with text selected in another app, Edit Mode uses that selection as its source — no need to paste it manually first.", theme::TEXT_MUTED, theme::FONT_FOOTER);
+                            ui.checkbox(&mut self.config.preserve_clipboard, "Preserve clipboard after paste");
+                            wrapped(ui, "Leave the dictated text on the clipboard after an automatic paste instead of restoring the previous contents.", theme::TEXT_MUTED, theme::FONT_FOOTER);
+                            ui.checkbox(&mut self.config.launch_at_login, "Launch Notype at login");
+                            wrapped(ui, "Start Notype automatically when you sign in to Windows.", theme::TEXT_MUTED, theme::FONT_FOOTER);
+                            ui.checkbox(&mut self.config.alert_sounds, "Play alert sounds");
+                            wrapped(ui, "Play a short beep on errors and cancellations.", theme::TEXT_MUTED, theme::FONT_FOOTER);
+                            ui.checkbox(&mut self.config.keep_bluetooth_mic_ready, "Keep Bluetooth microphone ready");
+                            wrapped(ui, "Warm up a Hands-Free Bluetooth microphone so the first recording is not clipped.", theme::TEXT_MUTED, theme::FONT_FOOTER);
+                            ui.checkbox(&mut self.config.double_tap_to_toggle, "Double-tap Hold to Talk to lock recording");
+                            wrapped(ui, "Double-tap the hold shortcut to keep recording after you release the key. Press the shortcut again to stop.", theme::TEXT_MUTED, theme::FONT_FOOTER);
+                            ui.checkbox(&mut self.config.frosted_glass, "Frosted glass / blur behind windows");
+                            wrapped(ui, "Apply Windows DWM blur behind the main window when enabled.", theme::TEXT_MUTED, theme::FONT_FOOTER);
                             ui.checkbox(&mut self.config.live_dictation, "Live dictation — paste text while you speak");
                             ui.checkbox(&mut self.config.typing_sound, "Typewriter sound while text is typed");
                             wrapped(ui, "One toggle starts a live session. Each pause is transcribed and pasted at the cursor; the next toggle stops it. Edit Mode always uses the normal single-result flow.", theme::TEXT_MUTED, theme::FONT_FOOTER);
@@ -2018,7 +2676,7 @@ impl eframe::App for App {
                             ui.add_space(theme::SPACE_MD);
                             info_box(ui, "No telemetry, analytics, update polling or Notype server.");
                             info_box(ui, "This build is not release-ready. Global shortcuts use a low-level keyboard hook; automatic insertion is a Ctrl+V paste into the app with focus after dictation (skipped when Notype has focus) and depends on the focused field. Live dictation transcribes each pause separately (transcription only, no cleanup); original-field insertion remains pending.");
-                            wrapped(ui, "Based on Notype by its upstream contributors. See docs/windows-notype/STATUS.md for verification and release blockers.", theme::TEXT_MUTED, theme::FONT_FOOTER);
+                            wrapped(ui, "Based on Notype by its upstream contributors. See docs/windows/STATUS.md for verification and release blockers.", theme::TEXT_MUTED, theme::FONT_FOOTER);
                             ui.add_space(theme::SPACE_MD);
                             if ui.add(action_button("Quit Notype")).clicked() {
                                 intent_quit = true;
@@ -2086,6 +2744,8 @@ impl eframe::App for App {
 
         self.show_overlay(ctx);
         self.show_typewriter(ctx);
+        self.show_letters_window(ctx);
+        self.show_mini_typewriter(ctx);
 
         // Repaint only while a timer or animation is needed (typewriter
         // reveal, elapsed time, pulsing dot, recording watchdog, progress
@@ -2103,6 +2763,11 @@ impl eframe::App for App {
             ctx.request_repaint_after(wait);
         } else if self.overlay_busy() {
             ctx.request_repaint_after(Duration::from_millis(120));
+        } else if self.shortcuts_on {
+            // Keep the UI loop spinning so global shortcut events queued
+            // by the hook thread are picked up even while a child window
+            // (like the Typewriter) has focus.
+            ctx.request_repaint_after(Duration::from_millis(200));
         }
     }
 }
@@ -2147,7 +2812,7 @@ fn spawn_live_worker(
                 } else {
                     text.clone()
                 };
-                let pasted = chunk.paste && insertion::paste(&to_paste).is_ok();
+                let pasted = chunk.paste && insertion::paste_preserve(&to_paste, config.preserve_clipboard).is_ok();
                 Ok((text, pasted))
             })();
             let rate_limited = matches!(result, Err(Error::Http(429)));
@@ -2160,3 +2825,36 @@ fn spawn_live_worker(
         }
     });
 }
+
+/// Add or remove Notype from the Windows "Run" key so it starts at login.
+fn sync_launch_at_login(enabled: bool) {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let exe_str = exe.to_string_lossy();
+    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    let value_name = "Notype";
+    if enabled {
+        let _ = std::process::Command::new("reg")
+            .args(["add", key, "/v", value_name, "/t", "REG_SZ", "/d", &exe_str, "/f"])
+            .output();
+    } else {
+        let _ = std::process::Command::new("reg")
+            .args(["delete", key, "/v", value_name, "/f"])
+            .output();
+    }
+}
+
+/// Play a short alert beep if alert sounds are enabled.
+fn alert_beep(enabled: bool) {
+    if !enabled {
+        return;
+    }
+    #[cfg(windows)]
+    unsafe {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn Beep(dw_freq: u32, dw_duration: u32) -> i32;
+        }
+        Beep(750, 120);
+    }
+}
+
