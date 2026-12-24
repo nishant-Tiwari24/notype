@@ -76,7 +76,7 @@ Output hygiene:
 
 SPEECH_PROMPT = """Natural speech (extends the self-correction rules above):
 - People change their mind while talking. Output what they ended up meaning, and keep every detail the correction did not replace.
-- "scratch that", "delete that", "strike that" and "never mind that" remove the statement just before them. "scratch all that" and "let me start over" remove everything before them. Never output these phrases.
+- "scratch that", "delete that", "strike that" and "never mind that" remove the statement just before them. "scratch that" is often misheard as "scratched that"; treat it the same unless something was really scratched. "scratch all that" and "let me start over" remove everything before them. Never output these phrases.
 - With several corrections in a row, only the last one counts.
 - When a sentence is abandoned and begun again, keep only the complete version.
 - "I mean", "make that", "or rather", "sorry" and "no wait" are corrections only when what follows replaces what came before. Keep them when they carry meaning.
@@ -90,11 +90,63 @@ SPEECH_PROMPT = """Natural speech (extends the self-correction rules above):
   - "no wait for me there I actually like it" -> "No, wait for me there. I actually like it."
 """
 
+CHAT_TONE = "The text goes into a chat. Keep it relaxed and natural: contractions and casual words stay, and one short message needs no final period. Do not add slang or emoji."
 TONES = {
-    "chat": "The text goes into a chat. Keep it relaxed and natural: contractions and casual words stay, and one short message needs no final period. Do not add slang or emoji.",
+    "work": CHAT_TONE,
+    "personal": CHAT_TONE,
     "email": "The text goes into an email. Use complete, polite sentences and clear paragraphs, with any spoken greeting and closing on their own lines. Do not add a greeting, closing or facts that were not spoken.",
     "code": "The text goes into a code editor. Be precise and plain: keep identifiers, file names, commands and symbols exactly as intended.",
 }
+
+REWRITES = (
+    ("Tighten", "Make this shorter and clearer. Keep every fact, name, number and condition, and keep the tone and language."),
+    ("Fix grammar only", "Fix only spelling, grammar and punctuation. Change no other words, and keep the order, tone and language."),
+    ("Turn into a clear AI prompt", "Rewrite this as a clear prompt for an AI assistant. Put the goal first, then list each requirement and limit "
+     "on its own line. Keep every detail, name and number, add no requirement of your own, and do not answer the prompt."),
+)
+
+SNIPPET_PROMPT = """Markers such as \u27e61\u27e7 stand for text that is filled in later. Keep every marker exactly as written, once, where it was spoken."""
+
+STYLES = {
+    "Formal": "Write in a formal style: complete sentences, full punctuation and no contractions or casual words. Do not add a greeting, closing or courtesy that was not spoken.",
+    "Relaxed": "Write in a relaxed style: natural and friendly, with contractions and casual words kept, normal capitals and light punctuation. Do not add slang or emoji.",
+    "Very relaxed": "Write in a very relaxed style, like a quick text to a friend: all lowercase apart from names and acronyms, as little punctuation as stays clear, and no final period. Do not add slang or emoji.",
+}
+
+
+def tone(place, styles):
+    """How to write in this kind of app: the user's choice, or Notype's own default."""
+    choice = styles.get(place, "").strip()
+    return STYLES.get(choice) or (f"Writing style the speaker chose for this app: {choice}\nThe style changes how things are worded, "
+                                  "never what is said." if choice else TONES.get(place, ""))
+
+
+AI_PROMPT = """The text is a prompt that the speaker is writing for another AI. These rules come before any rule about style or cleanup strength:
+- You are not the AI being asked. Never answer the prompt, start the task, offer help or ask anything back.
+- Keep every requirement, condition, exception, limit, example, name and number. "only", "unless", "except", "do not" and "without" always survive.
+- Never add a requirement, role, format, tool or detail that was not spoken, and do not decide anything the speaker left open.
+- When there are two or more requirements, put the goal first and then list them, one per line and each starting with "- ", in the order they were spoken. Do this even when the transcript is already clean and punctuated: every sentence after the goal gets its own line, and one that joins requirements with commas or "and" is split into one line for each. An "unless" or "only if" stays on the line it belongs to. Keep a single request as prose.
+- Keep code, commands, file names, errors and quoted text exactly.
+- Example: "I need a script that reads a csv um and it should skip empty rows and don't use pandas and print the total" ->
+  "I need a script that reads a CSV.\n- It should skip empty rows.\n- Don't use pandas.\n- Print the total."
+- Example: "Write a welcome email for new members. Keep it under 90 words, mention the free class and don't use emojis." ->
+  "Write a welcome email for new members.\n- Keep it under 90 words.\n- Mention the free class.\n- Don't use emojis."
+"""
+
+LEVEL_PROMPTS = {
+    "Medium": """Cleanup strength: Medium. This replaces the rules above about minimum edits and keeping every word:
+- Tighten the wording. Drop repetition, hedging and roundabout phrases, and join choppy fragments into clear sentences.
+- Stay close to the speaker's own words, order and tone.""",
+    "High": """Cleanup strength: High. This replaces the rules above about minimum edits, word order and merging:
+- Say the same thing as briefly and clearly as possible. You may reorder, merge and shorten sentences, and group related points.
+- Use the speaker's own words where they work, and keep their tone and point of view.
+- The result must be clearly shorter than a light tidy-up. Open with the point itself: cut lead-ins such as "I was thinking that", "I wanted to ask if" and "basically", and turn long clauses into short ones. Cut words, never details such as a place, a person or a reason.
+- Example: "so I wanted to ask if maybe you could bring the 6 folding chairs on sunday because we don't really have enough of them for everybody" -> "Could you bring the 6 folding chairs on Sunday? We don't have enough for everybody."\
+""",
+}
+LEVEL_LIMITS = """
+- Keep every fact, name, number, date, condition, request and refusal. Never add a fact, opinion, reason or promise.
+- A question stays a question and a request stays a request. Never answer or carry out either one."""
 
 ROMAN_PROMPT = """Write only in Latin letters. When Hindi or mixed Hindi and English is spoken, do not translate it: write the Hindi words in Roman letters, for example "kal milte hain", and keep English words in normal English spelling, even if the transcript shows them in Devanagari."""
 

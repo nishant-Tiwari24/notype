@@ -6,9 +6,12 @@ from concurrent.futures import Future
 import hashlib
 import io
 import threading
+import time
 
+from filenames import found_in
 from provider import TEXT_ONLY_MODELS, ProviderError, summarize_context
-from windows_input import (NativeField, activate_window, focused_target, native_char_bounds,
+from routing import EDITORS
+from windows_input import (NativeField, activate_window, continues, focused_target, native_char_bounds,
                            native_field, native_password, user32, window_metadata)
 
 
@@ -27,8 +30,9 @@ class Snapshot:
     image: str = ""
     terminal: bool = False
     title: str = field(default="", compare=False, repr=False)  # Where dictation began; kept in memory only.
-    place: str = ""  # The kind of app: chat, email or code.
+    place: str = ""  # The kind of app, one of routing.PLACES.
     summary: object = field(default=None, compare=False, repr=False)  # A Future, while a screenshot is summarized.
+    files: list = field(default_factory=list, compare=False, repr=False)  # File names on screen, filled in while the user speaks.
     control: object = field(default=None, compare=False, repr=False)
 
 
@@ -39,7 +43,7 @@ def control_fingerprint(pattern, selected_range, uia):
         return ""
     prefix = document.Clone()
     if not prefix.MoveEndpointByRange(uia.TextPatternRangeEndpoint.End, selected_range,
-                                     uia.TextPatternRangeEndpoint.Start):
+                                     uia.TextPatternRangeEndpoint.Start, waitTime=0):
         return ""
     offset = len(prefix.GetText(32001))
     length = len(selected_range.GetText(32001))
@@ -84,9 +88,9 @@ def capture(target, context=False, edit=False, original=False, retain_control=Fa
                         if context or original or edit:
                             nearby_range = selected_range.Clone()
                             nearby_range.MoveEndpointByUnit(uia.TextPatternRangeEndpoint.Start,
-                                                            uia.TextUnit.Character, -800)
+                                                            uia.TextUnit.Character, -800, waitTime=0)
                             nearby_range.MoveEndpointByUnit(uia.TextPatternRangeEndpoint.End,
-                                                            uia.TextUnit.Character, 800)
+                                                            uia.TextUnit.Character, 800, waitTime=0)
                             local_text = nearby_range.GetText(1600)
                             if original or edit:
                                 fingerprint = control_fingerprint(pattern, selected_range, uia)
@@ -130,6 +134,50 @@ def field_text(target):
             return text if 0 < len(text) <= FIELD_LIMIT and focused_target() == target else None
     except Exception:
         return None
+
+
+def select_text(target, text):
+    """Select the text Notype inserted in the focused field, only if it is still there exactly. Returns whether it is selected."""
+    if not text or not target or focused_target() != target or native_password(target):
+        return False
+
+    def same(part):  # Fields report line breaks in different ways.
+        return part.GetText(2 * len(text) + 1).replace("\r\n", "\n").replace("\r", "\n") == text.replace("\r\n", "\n")
+
+    try:
+        import uiautomation as uia
+        start, end, character = uia.TextPatternRangeEndpoint.Start, uia.TextPatternRangeEndpoint.End, uia.TextUnit.Character
+        with uia.UIAutomationInitializerInThread():
+            control = uia.GetFocusedControl()
+            pattern = None if not control or control.IsPassword else control.GetPattern(uia.PatternId.TextPattern)
+            if not pattern:
+                return False
+            whole = pattern.DocumentRange.GetText(FIELD_LIMIT + 1)
+            selection, found = pattern.GetSelection(), None
+            if len(whole) > FIELD_LIMIT:
+                return False
+            if selection:  # Right before the caret, where inserting left it.
+                near = selection[0].Clone()
+                near.MoveEndpointByRange(start, near, end, waitTime=0)
+                near.MoveEndpointByUnit(start, character, -len(text), waitTime=0)
+                found = near if same(near) else None
+            for line_break in ("\n", "\r", "\r\n") if found is None else ():
+                shown = text.replace("\r\n", "\n").replace("\n", line_break)
+                if whole.count(shown) == 1:
+                    found = pattern.DocumentRange.FindText(shown, False, False)
+                    break
+            if not found or not same(found):
+                return False
+            following = found.Clone()
+            following.MoveEndpointByRange(start, found, end, waitTime=0)
+            following.MoveEndpointByUnit(end, character, 1, waitTime=0)
+            if continues(text, following.GetText(1)):
+                return False
+            found.Select(waitTime=0)
+            chosen = pattern.GetSelection()
+            return bool(chosen and same(chosen[0]) and focused_target() == target)
+    except Exception:
+        return False
 
 
 def strayed(original):
@@ -224,6 +272,23 @@ def capture_image(snapshot, max_dimension, desktop_fallback=False):
         return ""
 
 
+def visible_files(target, files, seconds=1.5, limit=1500):
+    """Add the file names in an editor's title, tabs and file list. Nothing waits for this, and it stops when its time is up."""
+    files += found_in(window_metadata(target)[1])
+    try:
+        import uiautomation as uia
+        with uia.UIAutomationInitializerInThread():
+            window = uia.ControlFromHandle(target[0])
+            deadline = time.monotonic() + seconds  # Starting UI Automation for the first time is not counted.
+            for count, (control, _depth) in enumerate(uia.WalkControl(window, maxDepth=40)):
+                if count >= limit or time.monotonic() > deadline:
+                    return
+                if control.ControlType in (uia.ControlType.TabItemControl, uia.ControlType.TreeItemControl, uia.ControlType.ListItemControl):
+                    files += found_in(control.Name)
+    except Exception:
+        return  # Names are a help, never a requirement.
+
+
 class ContextTask:
     """Collect optional context concurrently with microphone recording."""
 
@@ -233,6 +298,7 @@ class ContextTask:
         self.settings = settings
         self.value = initial
         self.summary = None
+        self.files = []
         self.done = threading.Event()
         threading.Thread(target=self.collect, daemon=True).start()
 
@@ -248,6 +314,9 @@ class ContextTask:
                     # Summarize while the user is still speaking.
                     self.summary = Future()
                     result = replace(result, image=image, summary=self.summary)
+            if settings.context and not result.password and window_metadata(result.target)[0].lower() in EDITORS:
+                result = replace(result, files=self.files)
+                threading.Thread(target=visible_files, args=(result.target, self.files), daemon=True).start()
             self.value = result
         finally:
             self.done.set()

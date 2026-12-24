@@ -12,8 +12,8 @@ import urllib.request
 import uuid
 import wave
 from urllib.parse import urlsplit
-from prompts import CLEANUP_PROMPT, CONTEXT_PROMPT, EDIT_PROMPT, FORMAT_PROMPT, ROMAN_PROMPT, SPEECH_PROMPT, TONES
-from transcript import (distrust_empty, echoes_prompt, executed_instruction, hallucination, normalize, safe_text,
+from prompts import AI_PROMPT, CLEANUP_PROMPT, CONTEXT_PROMPT, EDIT_PROMPT, FORMAT_PROMPT, LEVEL_LIMITS, LEVEL_PROMPTS, ROMAN_PROMPT, SNIPPET_PROMPT, SPEECH_PROMPT
+from transcript import (distrust_empty, drops_details, echoes_prompt, executed_instruction, hallucination, normalize, safe_text,
                         sanitize_cleanup, silent)
 
 BASE_URL = "https://api.groq.com/openai/v1"
@@ -25,8 +25,13 @@ USER_AGENT = "Notype-Windows/1.0"
 class ProviderError(Exception):
     def __init__(self, message, status=None, retry_after=60):
         super().__init__(message)
-        self.status = status
+        self.status = status  # 0 when the provider could not be reached or did not answer in time.
         self.retry_after = retry_after
+
+    @property
+    def unavailable(self):
+        """The service is down or busy, as opposed to refusing the key or the request."""
+        return self.status is not None and (self.status in (0, 408, 429) or self.status >= 500)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -67,13 +72,14 @@ class Connections:
         self.idle = {}
         self.context = None
 
-    def open(self, url):
+    def open(self, url, timeout=60):
+        timeout = min(timeout, 20)  # Connecting takes no longer for a long recording.
         if url.scheme == "http":
-            connection = http.client.HTTPConnection(url.hostname, url.port, timeout=60)
+            connection = http.client.HTTPConnection(url.hostname, url.port, timeout=timeout)
         else:
             with self.lock:
                 self.context = self.context or ssl.create_default_context()
-            connection = http.client.HTTPSConnection(url.hostname, url.port, timeout=60, context=self.context)
+            connection = http.client.HTTPSConnection(url.hostname, url.port, timeout=timeout, context=self.context)
         connection.connect()
         return connection
 
@@ -100,12 +106,14 @@ class Connections:
         except (OSError, ValueError, http.client.HTTPException):
             pass
 
-    def exchange(self, url, body, headers):
+    def exchange(self, url, body, headers, timeout=60):
         """Return (status, headers, content). Redirects are returned, never followed."""
         while True:
             reused = self.take(url)
-            connection = reused or self.open(url)
+            connection = reused or self.open(url, timeout)
             try:
+                if connection.sock:
+                    connection.sock.settimeout(timeout)
                 connection.request("GET" if body is None else "POST", url.path, body, headers)
                 response = connection.getresponse()
                 content = response.read(MAX_RESPONSE + 1)
@@ -128,30 +136,30 @@ def proxied(url):
     return url.scheme in urllib.request.getproxies() and not urllib.request.proxy_bypass(url.hostname)
 
 
-def exchange(address, body, headers):
+def exchange(address, body, headers, timeout=60):
     url = urlsplit(address)
     if not proxied(url):
-        return CONNECTIONS.exchange(url, body, headers)
+        return CONNECTIONS.exchange(url, body, headers, timeout)
     request = urllib.request.Request(address, data=body, headers=headers)
     try:
-        with urllib.request.build_opener(NoRedirect()).open(request, timeout=60) as response:
+        with urllib.request.build_opener(NoRedirect()).open(request, timeout=timeout) as response:
             return response.status, response.headers, response.read(MAX_RESPONSE + 1)
     except urllib.error.HTTPError as error:
         return error.code, error.headers, error.read(8192)
 
 
-def request_json(path, key, body, content_type, base_url=BASE_URL):
+def request_json(path, key, body, content_type, base_url=BASE_URL, timeout=60):
     headers = {"Content-Type": content_type, "User-Agent": USER_AGENT, "Accept": "application/json"}
     if key:
         headers["Authorization"] = "Bearer " + key
     try:
-        status, response_headers, content = exchange(validate_url(base_url) + path, body, headers)
+        status, response_headers, content = exchange(validate_url(base_url) + path, body, headers, timeout)
         if len(content) > MAX_RESPONSE:
             raise ProviderError("Provider response is too large.")
         if 200 <= status < 300:
             return json.loads(content)
     except (OSError, ValueError, http.client.HTTPException):
-        raise ProviderError("Could not reach the provider or read its response.") from None
+        raise ProviderError("Could not reach the provider or read its response.", 0) from None
     else:
         try:
             retry_after = min(86400, max(1, float(response_headers.get("Retry-After", "60"))))
@@ -207,7 +215,7 @@ def completion_request(payload, key, base_url):
         return request_json("/chat/completions", key, json.dumps(compatible).encode(), "application/json", base_url)
 
 
-def transcribe(audio, key, base_url=BASE_URL, model=TRANSCRIPTION_MODEL, language="", hint=""):
+def transcribe(audio, key, base_url=BASE_URL, model=TRANSCRIPTION_MODEL, language="", hint="", timeout=60, report=None):
     if not model or "\r" in model or "\n" in model:
         raise ProviderError("Invalid transcription model.")
     boundary = uuid.uuid4().hex
@@ -228,11 +236,13 @@ def transcribe(audio, key, base_url=BASE_URL, model=TRANSCRIPTION_MODEL, languag
         'Content-Type: audio/wav\r\n\r\n'
     ).encode() + audio + f'\r\n--{boundary}--\r\n'.encode()
     payload = request_json(
-        "/audio/transcriptions", key, body, f"multipart/form-data; boundary={boundary}", base_url
+        "/audio/transcriptions", key, body, f"multipart/form-data; boundary={boundary}", base_url, timeout=timeout
     )
     text = payload.get("text") if isinstance(payload, dict) else None
     if not isinstance(text, str):
         raise ProviderError("Groq returned an invalid transcription response.")
+    if report and text.strip():
+        report(payload.get("language"))
     if hallucination(text, payload) or hint and normalize(text) in normalize(hint) and silent(payload):
         return ""
     return safe_text(text)
@@ -240,7 +250,7 @@ def transcribe(audio, key, base_url=BASE_URL, model=TRANSCRIPTION_MODEL, languag
 
 def cleanup(text, key, base_url=BASE_URL, model=CLEANUP_MODEL, *, vocabulary="",
             context="", language="", custom_prompt="", selection="", exact=False, instruction_guard=True,
-            smart_format=False, place="", about="", roman=False):
+            smart_format=False, tone="", ai=False, about="", roman=False, level="Light"):
     prompt = custom_prompt.strip() or CLEANUP_PROMPT.strip()
     if selection:
         prompt = EDIT_PROMPT.strip()
@@ -253,15 +263,21 @@ def cleanup(text, key, base_url=BASE_URL, model=CLEANUP_MODEL, *, vocabulary="",
             prompt += "\n\n" + SPEECH_PROMPT.strip()
             if smart_format:
                 prompt += "\n\n" + FORMAT_PROMPT.strip()
-        if place in TONES:
-            prompt += "\n\n" + TONES[place]
+        if tone:
+            prompt += "\n\n" + tone
+        if level in LEVEL_PROMPTS:
+            prompt += "\n\n" + LEVEL_PROMPTS[level] + LEVEL_LIMITS
         if about:
             prompt += ("\nABOUT_SPEAKER is how the speaker describes their writing and world. Follow its style wishes and its "
                        "spellings of names. Never add facts from it.")
+    if ai and not selection and not exact:
+        prompt += "\n\n" + AI_PROMPT.strip()
     if roman and not language:
         prompt += "\nIMPORTANT: " + ROMAN_PROMPT
     if language:
         prompt += f"\nIMPORTANT: Translate the final text into {language}. Output only in {language}."
+    if "\u27e6" in text and not selection:
+        prompt += "\n" + SNIPPET_PROMPT
     if vocabulary:
         prompt += "\nCorrect matching names and terms using this vocabulary. Never insert unrelated terms."
     if context:
@@ -284,8 +300,10 @@ def cleanup(text, key, base_url=BASE_URL, model=CLEANUP_MODEL, *, vocabulary="",
     result = sanitize_cleanup(result, exact_translation=exact and bool(language), edit=bool(selection))
     if not selection and echoes_prompt(result, text, (prompt, vocabulary, context, about)):
         raise ProviderError("Cleanup echoed private prompt or context material.")
-    if not selection and instruction_guard and executed_instruction(text, result, language or "Latin letters" * roman):
+    if not selection and instruction_guard and executed_instruction(text, result, language or "Latin letters" * roman, level):
         raise ProviderError("Cleanup appeared to execute the dictated instruction.")
+    if ai and not selection and drops_details(text, result, language or roman):
+        raise ProviderError("Cleanup dropped part of the request.")
     if not selection and not result and distrust_empty(text):
         raise ProviderError("Cleanup returned empty text for a substantial dictation.")
     return result

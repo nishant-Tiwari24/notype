@@ -60,9 +60,9 @@ def sanitize_cleanup(text, exact_translation=False, edit=False):
 
 
 # Taking something back legitimately removes most of what was said.
-CORRECTED = re.compile(r"\b(?:scratch|delete|strike|forget|never ?mind) (?:all )?(?:that|this|it)\b|\bstart (?:over|again)\b"
+CORRECTED = re.compile(r"\b(?:scratch(?:ed)?|delete|strike|forget|never ?mind) (?:all )?(?:that|this|it)\b|\bstart (?:over|again)\b"
                        r"|\bno,? (?:wait|actually|sorry)\b|\bwait,? no\b|\bactually,? no\b|\bmake that\b|\bor rather\b", re.I)
-TAKEN_BACK = re.compile(r"\b(?:scratch|delete|strike|forget|never ?mind)(?: all)? (?:that|this|it)\W*$", re.I)
+TAKEN_BACK = re.compile(r"\b(?:scratch(?:ed)?|delete|strike|forget|never ?mind)(?: all)? (?:that|this|it)\W*$", re.I)
 
 
 def distrust_empty(raw):
@@ -90,9 +90,52 @@ def significant_tokens(text):
     return {word for word in normalize(text).split() if len(word) > 1 and word not in STOP_WORDS}
 
 
-def executed_instruction(raw, cleaned, language=""):
+# What is left of a contraction once its apostrophe is gone, as in "we ll".
+CONTRACTED = {"ll", "re", "ve", "don", "doesn", "didn", "isn", "aren", "wasn", "won", "can", "couldn", "wouldn", "shouldn", "haven",
+              "hasn", "not", "do", "does", "did", "will", "should", "going", "gonna"}
+ASKS = re.compile(r"^\W*(?:(?:um|uh|so|ok|okay|hey|well|and|but|yeah)\b\W*)*"
+                  r"(?:who|what|whats|where|why|how|which|is|are|do|does|did|can|could|will|would|should)\b", re.I)
+
+
+def invented(raw, cleaned):
+    """The words in the output that the speaker did not say in any form, and all the words that count."""
+    spoken = {word[:4] for word in normalize(raw).split()}
+    counted = {word for word in normalize(cleaned).split() if word not in STOP_WORDS | CONTRACTED and (len(word) > 1 or word.isdigit())}
+    return {word for word in counted if word[:4] not in spoken}, counted
+
+
+LIMITS = r"\b(?:not|never|without|except|unless|only|cannot|\w+n['’]t|none|nothing|avoid(?:s|ed|ing)?|skip(?:s|ped|ping)?|exclud(?:es?|ed|ing)|ignor(?:es?|ed|ing))\b"
+NUMBERS = "zero one two three four five six seven eight nine ten eleven twelve".split()
+PADDING = {"like", "okay", "ok", "yeah", "basically", "actually", "really", "know", "mean", "kind", "sort", "thing", "want", "need", "also"}
+
+
+def drops_details(raw, cleaned, translated=False):
+    """True when a prompt for another AI lost a number, a limit or much of what was said."""
+    if CORRECTED.search(raw):
+        return False
+    figures = [set(re.findall(r"\d+", re.sub(r"(?<=\d),(?=\d{3})", "", text))) for text in (raw, cleaned)]
+    written = {str(value) for value, word in enumerate(NUMBERS) if re.search(rf"\b{word}\b", cleaned, re.I)}  # "2" may become "two".
+    if figures[0] - figures[1] - written:
+        return True
+    if translated:
+        return False
+    spoken = re.sub(r"\b(\S+)(?:\W+\1\b)+", r"\1", raw, flags=re.I)  # "don't don't use" is one condition.
+    if len(re.findall(LIMITS, spoken, re.I)) > len(re.findall(LIMITS + r"|\bno\b", cleaned, re.I)):
+        return True
+    kept = {word[:4] for word in normalize(cleaned).split()}
+    said = significant_tokens(raw) - PADDING
+    return len(said) > 6 and sum(word[:4] in kept for word in said) * 2 < len(said)
+
+
+def executed_instruction(raw, cleaned, language="", level="Light"):
     if language.strip():
         return False
+    if level in ("Medium", "High"):
+        # Shortening drops words but brings in few new ones. An answer is mostly new words, or turns a question into a statement.
+        new, counted = invented(raw, cleaned)
+        written = {word for word in counted if not any(character.isdigit() for character in word)}
+        return bool(PREAMBLE.match(cleaned) and not leads_with_preamble(raw) or len(new & written) * 2 > len(written) or
+                    new and "?" not in cleaned and ("?" in raw or ASKS.match(raw)))
     raw_tokens, cleaned_tokens = significant_tokens(raw), significant_tokens(cleaned)
     raw_markers = raw_tokens & MARKERS
     if not raw_tokens or not cleaned_tokens or not raw_markers:

@@ -4,6 +4,8 @@ import ctypes as ct
 from ctypes import wintypes as wt
 import math
 import os
+import queue
+import threading
 import time
 
 from PIL import Image, ImageDraw, ImageFont
@@ -109,18 +111,23 @@ class Spring:
         return self.value
 
 
+def between(first, second, amount):
+    return first + (second - first) * amount
+
+
 class RecordingOverlay:
     """Notch: a black tab hanging from the top edge, as on the Mac. Pill and Compact float above the taskbar."""
 
     WEIGHTS = (.35, .55, .75, .9, 1.0, .9, .75, .55, .35)
     CREAM = "#ffffeb"
     MARGIN = 14
-    HOLD = {"done": .55, "error": 1.6, "notice": 3.2}
+    HOLD = {"done": .8, "error": 1.6, "notice": 3.2}
     NOTICE = 60  # Height with two lines of text
 
     def __init__(self, _root):
         self.visible = False
         self.shown = False
+        self.caption = ""
         self.phase = "recording"
         self.width = self.height = 1
         self.x = self.y = 0
@@ -170,20 +177,20 @@ class RecordingOverlay:
             return
         self.notch = settings.overlay_style == "Notch"
         self.timer = settings.show_timer
-        self.tall = 44 if settings.overlay_style == "Pill" else 32
-        self.widths = {"recording": (232 if self.timer else 168) if self.tall == 44 else (184 if self.timer else 104),
-                       "processing": 132 if self.tall == 44 else 104, "done": 64, "error": 150}
+        self.base = 44 if settings.overlay_style == "Pill" else 32
+        self.tall = self.NOTICE if phase == "notice" else self.base
+        self.widths = {"recording": (232 if self.timer else 168) if self.base == 44 else (184 if self.timer else 104),
+                       "processing": 132 if self.base == 44 else 104, "done": 64, "error": 150}
+        self.narrow, self.area = self.widths["recording"], info.work
         if phase == "notice":
-            self.tall = self.NOTICE
-            self.widths["notice"] = 44 + max(self.font.getlength(self.title), self.large.getlength(self.text)) / theme.scale / self.sampling
+            self.widths["notice"] = max(self.breadth(self.font, self.title), self.breadth(self.large, self.text))
         if not self.visible:
             self.present, self.high = Spring(0, .3, .72), Spring(0, .3, .8)
             self.high.value = self.NOTICE if phase == "notice" else self.tall
             self.wide = Spring(self.widths[phase] * .7, .3, .8)
-        self.width = round((max(*self.widths.values(), self.wide.value if self.visible else 0) + 2 * self.MARGIN) * theme.scale)
-        self.height = round((max(self.tall, self.high.value) + (1 if self.notch else 2) * self.MARGIN) * theme.scale)
-        self.x = (info.work.left + info.work.right - self.width) // 2
-        self.y = info.work.top if self.notch else info.work.bottom - self.height - round(4 * theme.scale)
+            self.phase = ""
+        self.caption = ""
+        self.fit()
         self.bars = [Spring(0, .18 + abs(index - 4) * .015, .88) for index in range(9)]
         self.elapsed = 0
         self.message = ""
@@ -191,9 +198,38 @@ class RecordingOverlay:
         self.visible, self.shown = True, False
         self.enter(phase)
 
+    def breadth(self, font, text):
+        return 44 + font.getlength(text) / theme.scale / self.sampling
+
+    def fit(self):
+        """Make the window large enough for every phase, at its place on the screen."""
+        self.width = round((max(*self.widths.values(), self.wide.value if self.visible else 0) + 2 * self.MARGIN) * theme.scale)
+        self.height = round((max(self.tall, self.high.value) + (1 if self.notch else 2) * self.MARGIN) * theme.scale)
+        self.x = (self.area.left + self.area.right - self.width) // 2
+        self.y = self.area.top if self.notch else self.area.bottom - self.height - round(4 * theme.scale)
+
+    def say(self, caption):
+        """Show a line of text below the waveform while recording goes on. An empty line removes it."""
+        if not self.visible or self.phase != "recording" or caption == self.caption:
+            return
+        self.caption = caption
+        self.tall = self.NOTICE if caption else self.base
+        self.widths["recording"] = max(self.narrow, self.breadth(self.font, caption) if caption else 0)
+        self.fit()
+
     def enter(self, phase):
+        if self.caption and phase != "recording":
+            self.caption, self.tall = "", self.base
+        if phase == "leaving":
+            self.drawn = self.phase  # What is on the tab rides out with it.
+        else:
+            self.drawn, self.before = phase, self.phase
+            if phase != "done" or self.before != "processing":  # The capsule is there already, and becomes the tick.
+                self.mark = Spring(0, .24)
+        if phase == "processing" or phase == "done" and self.phase != "processing":
+            self.slide = Spring(0, .3)
+        self.melt = self.melt if phase == "leaving" and self.drawn == "done" else Spring(0, .4, .82)
         self.phase, self.since = phase, time.monotonic()
-        self.mark = Spring(0, .24)
 
     def process(self):
         if self.visible:
@@ -206,7 +242,7 @@ class RecordingOverlay:
             self.enter("done" if sent else "error")
 
     def hide(self):
-        if self.visible:
+        if self.visible and self.phase != "leaving":
             self.enter("leaving")
 
     def tick(self, capture=None):
@@ -225,8 +261,16 @@ class RecordingOverlay:
             self.wide.update(self.widths.get(self.phase, self.wide.value), step)
             self.high.update(self.tall, step)
             self.mark.update(1, step)
+            if self.phase == "processing":
+                place = (27 * self.mark.value - 8) * math.sin((now - self.since) * 4.4)
+                self.slide.speed, self.slide.value = (place - self.slide.value) / max(step, .001), place
+            elif self.drawn == "done":
+                self.slide.update(0, step)
+                self.melt.update(1, step)
         else:
             self.present.value, self.mark.value = 0 if leaving else 1, 1
+            if self.drawn == "done":
+                self.slide.value, self.melt.value = 0, 1
             self.wide.value, self.high.value = self.widths.get(self.phase, self.wide.value), self.tall
         if leaving and self.present.value < .02:
             self.remove()
@@ -261,46 +305,62 @@ class RecordingOverlay:
         draw.rounded_rectangle((middle - half, top, middle + half, bottom), radius, fill=face)
         center = bottom - tall / 2
         appear = min(1.0, max(0.0, self.mark.value))
-        if self.phase == "recording":
+        fading = max(0.0, 1 - appear * 1.6)
+        if self.drawn == "recording":
+            if self.caption:
+                draw.text((middle, center + 14 * zoom), self.caption, font=self.font, fill=mix(face, "#f0c6a0", appear), anchor="mm")
+                center -= 10 * zoom
             self.draw_wave(draw, middle, center, zoom)
             if self.timer:
-                # The Mac power light, breathing while Notype listens.
-                breath = .72 + .28 * math.sin(now * 3.4) if theme.motion_enabled() else 1
-                x, dot = middle - half + 17 * zoom, 3.4 * zoom
-                draw.ellipse((x - dot, center - dot, x + dot, center + dot), fill=mix(face, "#4fc79e", breath * appear))
-                draw.text((middle + half - 14 * zoom, center), f"{self.elapsed // 60}:{self.elapsed % 60:02d}",
-                          font=self.font, fill=mix(face, self.CREAM, appear), anchor="rm")
-        elif self.phase == "processing":
-            self.draw_carriage(draw, middle, center, zoom, now, appear, face)
-        elif self.phase == "done":
-            grow = zoom * (.6 + .4 * appear)
-            draw.line((middle - 6 * grow, center, middle - 1.5 * grow, center + 4.5 * grow, middle + 6.5 * grow, center - 4.5 * grow),
-                      fill=mix(face, "#6fc6a9", appear), width=round(2.2 * zoom), joint="curve")
-        elif self.phase == "error":
+                self.draw_timer(draw, middle, half, center, zoom, now, appear, face)
+        elif self.drawn in ("processing", "done"):
+            if self.before == "recording" and fading:  # The voice settles into the rail.
+                self.draw_wave(draw, middle, center, zoom, mix(face, self.CREAM, fading))
+                if self.timer:
+                    self.draw_timer(draw, middle, half, center, zoom, now, fading, face)
+            self.draw_carriage(draw, middle, center, zoom, appear, face)
+        elif self.drawn == "error":
             draw.text((middle, center), self.message, font=self.font, fill=mix(face, "#f0b8ae", appear), anchor="mm")
-        elif self.phase == "notice":
+        elif self.drawn == "notice":
             draw.text((middle, center - 11 * zoom), self.title, font=self.font, fill=mix(face, "#6fc6a9", appear), anchor="mm")
             draw.text((middle, center + 10 * zoom), self.text, font=self.large, fill=mix(face, self.CREAM, appear), anchor="mm")
         return image.resize((self.width, self.height), Image.Resampling.BOX)
 
-    def draw_wave(self, draw, middle, center, zoom):
-        low, high = 3.5, self.tall * .56
+    def draw_timer(self, draw, middle, half, center, zoom, now, appear, face):
+        # The Mac power light, breathing while Notype listens.
+        breath = .72 + .28 * math.sin(now * 3.4) if theme.motion_enabled() else 1
+        x, dot = middle - half + 17 * zoom, 3.4 * zoom
+        draw.ellipse((x - dot, center - dot, x + dot, center + dot), fill=mix(face, "#4fc79e", breath * appear))
+        draw.text((middle + half - 14 * zoom, center), f"{self.elapsed // 60}:{self.elapsed % 60:02d}",
+                  font=self.font, fill=mix(face, self.CREAM, appear), anchor="rm")
+
+    def draw_wave(self, draw, middle, center, zoom, color=CREAM):
+        low, high = 3.5, self.base * .56
         for index, bar in enumerate(self.bars):
             x = middle + (index - 4) * 6 * zoom
             half = (low + (high - low) * min(1.0, max(0.0, bar.value))) / 2 * zoom
-            draw.rounded_rectangle((x - 1.6 * zoom, center - half, x + 1.6 * zoom, center + half), 1.6 * zoom, fill=self.CREAM)
+            draw.rounded_rectangle((x - 1.6 * zoom, center - half, x + 1.6 * zoom, center + half), 1.6 * zoom, fill=color)
 
-    def draw_carriage(self, draw, middle, center, zoom, now, appear, face):
-        """The Mac processing indicator: a walnut capsule travelling along the typewriter rail."""
-        rail, capsule = 27 * zoom * appear, 8 * zoom
-        travel = (rail - capsule) * (math.sin((now - self.since) * 4.4) if theme.motion_enabled() else 0)
-        draw.rounded_rectangle((middle - rail, center - .9 * zoom, middle + rail, center + .9 * zoom), .9 * zoom,
-                               fill=mix(face, "#a5a8a7", appear))
-        x = middle + travel
-        draw.rounded_rectangle((x - capsule, center - 4.2 * zoom, x + capsule, center + 4.2 * zoom), 4.2 * zoom,
-                               fill=mix(face, "#9e6b42", appear))
-        draw.rounded_rectangle((x - capsule + 3 * zoom, center - 2.8 * zoom, x + capsule - 3 * zoom, center - 1.6 * zoom),
-                               .6 * zoom, fill=mix(face, "#c79a72", appear))
+    def draw_carriage(self, draw, middle, center, zoom, appear, face):
+        """The Mac processing indicator, a walnut capsule travelling along the typewriter rail. Once done, it bends into a tick."""
+        melt = self.melt.value
+        solid = min(1.0, max(0.0, melt))
+        rail = 27 * zoom * appear * (1 - solid)
+        if rail > zoom:
+            draw.rounded_rectangle((middle - rail, center - .9 * zoom, middle + rail, center + .9 * zoom), .9 * zoom,
+                                   fill=mix(face, "#a5a8a7", appear * (1 - solid)))
+        # The same three points are the capsule's two ends and middle, then the tick's.
+        points = [(middle + (self.slide.value + between(x, tick_x, melt) * appear) * zoom, center + tick_y * melt * appear * zoom)
+                  for x, (tick_x, tick_y) in zip((-3.8, 0, 3.8), ((-6, 0), (-1.5, 4.5), (6.5, -4.5)))]
+        thick = max(1, round(between(8.4, 2.4, solid) * zoom * appear))
+        color, reach = mix("#9e6b42", "#6fc6a9", solid), (thick - 1) / 2
+        draw.line(points, fill=color, width=thick)
+        for x, y in points:  # Round ends and a round bend
+            draw.ellipse((x - reach, y - reach, x + reach, y + reach), fill=color)
+        if solid < .4 and appear > .8:
+            (left, y), _, (right, _) = points
+            draw.rounded_rectangle((left - 1.2 * zoom, y - 2.8 * zoom, right + 1.2 * zoom, y - 1.6 * zoom), .6 * zoom,
+                                   fill=mix(color, "#c79a72", 1 - solid / .4))
 
     def paint(self, image, opacity=1.0):
         screen = user32.GetDC(None)
@@ -348,3 +408,53 @@ class RecordingOverlay:
             self.handle = None
         if self.registered:
             user32.UnregisterClassW(self.name, self.instance)
+
+
+class LiveOverlay:
+    """The overlay on a thread of its own, so it keeps moving while the app checks a field, pastes or redraws its window."""
+
+    FRAME = 1 / 60
+
+    def __init__(self):
+        self.requests = queue.SimpleQueue()
+        self.capture = None  # The recording whose level is shown.
+        self.overlay = None
+        ready = threading.Event()
+        self.thread = threading.Thread(target=self.run, args=(ready,), name="Overlay", daemon=True)
+        self.thread.start()
+        ready.wait(5)
+
+    def run(self, ready):
+        overlay = self.overlay = RecordingOverlay(None)  # Windows ties a window to the thread that made it.
+        ready.set()
+        message, due = wt.MSG(), 0.0
+        while True:
+            moving = overlay.visible or overlay.notices and overlay.handle
+            try:
+                request = self.requests.get(timeout=max(.001, due - time.monotonic()) if moving else .05)
+            except queue.Empty:
+                request = ()
+            if request is None:
+                overlay.close()
+                return
+            try:
+                if request:
+                    name, arguments = request
+                    getattr(overlay, name)(*arguments)
+                now = time.monotonic()
+                if now >= due or request and request[0] == "show":
+                    due = now + self.FRAME
+                    overlay.tick(self.capture)
+            except Exception:  # A picture that cannot be drawn must never stop later ones.
+                overlay.remove()
+            while user32.PeekMessageW(ct.byref(message), None, 0, 0, 1):
+                user32.DispatchMessageW(ct.byref(message))
+
+    def __getattr__(self, name):
+        if name in ("show", "say", "process", "finish", "hide", "notice"):
+            return lambda *arguments: self.requests.put((name, arguments))
+        return getattr(self.overlay, name)
+
+    def close(self):
+        self.requests.put(None)
+        self.thread.join(2)

@@ -6,7 +6,7 @@ import tkinter as tk
 from tkinter import ttk
 
 import dictionary
-from prompts import ASSISTANT_PROMPT, ROMAN_PROMPT, TONES
+from prompts import ASSISTANT_PROMPT, ROMAN_PROMPT, tone
 from provider import ProviderError, completion_request, completion_text, model_options
 import theme
 from theme import SANS, px
@@ -34,8 +34,9 @@ def parse(reply):
 
 def decide(request, settings, key, snapshot):
     prompt = ASSISTANT_PROMPT.strip()
-    if settings.match_tone and snapshot.place in TONES:
-        prompt += "\n\n" + TONES[snapshot.place]
+    style = tone(snapshot.place, settings.styles) if settings.match_tone else ""
+    if style:
+        prompt += "\n\n" + style
     if settings.roman_script and not settings.language:
         prompt += "\n" + ROMAN_PROMPT
     if settings.language:
@@ -53,7 +54,7 @@ class Preview:
 
     def __init__(self, root, text, shortcut, place, insert):
         self.insert = insert
-        self.window = window = tk.Toplevel(root, background=theme.LINE)
+        self.window = window = tk.Toplevel(root, background=theme.EDGE)
         window.withdraw()
         window.overrideredirect(True)  # Windows does not activate these when they appear.
         window.attributes("-topmost", True)

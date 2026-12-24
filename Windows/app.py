@@ -1,9 +1,10 @@
 """Notype's Windows desktop application and dictation pipeline."""
 
 from collections import Counter
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import hashlib
 import base64
+import importlib
 import io
 import os
 import queue
@@ -14,6 +15,7 @@ import time
 from datetime import datetime
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
+from types import SimpleNamespace
 import webbrowser
 from urllib.parse import quote_plus, urlsplit
 
@@ -22,23 +24,25 @@ from PIL import Image, ImageDraw, ImageTk
 import pystray
 
 from assistant import Preview
-from context import ContextTask, Snapshot, capture, field_text, insertion_target, reactivate_original, strayed
+from context import ContextTask, Snapshot, capture, field_text, insertion_target, reactivate_original, select_text, strayed
 from ahead import AheadTranscriber
-from audio import AudioMute, AudioPlayer, Microphone, alert
+from audio import AudioMute, AudioPlayer, Microphone, alert, preferred
 from branding import app_icon, register_fonts
 from clipboard import Clipboard
 import dictionary
 from flow import Flow
 from history import Run, RunLog
+from languages import CODES, NAMES, listed
+from lists import Changes, EntryList
 from onboarding import Onboarding
-from overlay import RecordingOverlay, monitors
+from overlay import LiveOverlay, monitors
 from pipeline import Result, process_audio, process_request, process_text, speech_to_text
 from prompt_lab import PromptLab
-from prompts import CLEANUP_PROMPT, CONTEXT_PROMPT
+from prompts import CLEANUP_PROMPT, CONTEXT_PROMPT, STYLES
 from provider import CONNECTIONS, ProviderError, models
 from realtime import RealtimeSession
-from routing import TERMINALS, place
-from settings import Settings, load_keys, save_keys
+from routing import BROWSERS, EDITORS, PLACES, TERMINALS, macro_rows, place, rows_to_macros
+from settings import LEVELS, Settings, load_keys, save_keys
 from startup import set_startup
 import theme
 from theme import GREEN, SANS, px
@@ -46,21 +50,70 @@ from shortcut_capture import ShortcutCapture
 from typewriter import TypewriterDesk
 from voice_profile import ProfilePage, VoiceProfile
 from updater import check_release, current_version, install_download, trusted_download
-from windows_input import (Hotkey, SingleInstance, get_shortcuts, modifiers_released,
+from windows_input import (PASTING_TERMINALS, TERMINAL_PASTE, Hotkey, SingleInstance, get_shortcuts, modifiers_released,
                            activate_app, activate_window, focused_target, native_field, press_enter, replace_native, restore_window,
-                           running_apps, type_text, window_metadata)
+                           running_apps, select_native, type_text, window_metadata)
+
+SHORTCUTS = ("hold", "toggle", "paste", "ask", "undo")
+KEEP_SECONDS = 600  # How long a failed or cancelled recording can be brought back.
+CONNECTION = ("transcription_url", "transcription_model", "backup_url", "backup_model", "cleanup_url", "cleanup_model", "fallback_model")
+
+
+@dataclass
+class Dictation:
+    """One recording and everything it was made with. It lives in memory only."""
+    recorder: object
+    settings: Settings
+    keys: tuple
+    snapshot: Snapshot
+    preference: str
+    context_task: object = None
+    ahead: object = None
+    ask: bool = False
+    local_test: bool = False
+    writer_target: tuple | None = None
+    control: object = None
+    kept_at: float = 0.0
+    delivered: bool = False  # Its text has arrived, so Paste Again has the words.
+
+
+@dataclass(frozen=True)
+class Inserted:
+    """The text Notype last put in a field, and the text it can be swapped with."""
+    target: tuple
+    shown: str
+    other: str
+    names: tuple = ("Your original words", "The cleaned text")
+
+
+class Choices:
+    """A setting that holds several named choices, read like a Tk variable. A choice left at its default is not stored."""
+
+    def __init__(self, variables, default):
+        self.variables, self.default = variables, default
+
+    def get(self):
+        chosen = {name: variable.get().strip() for name, variable in self.variables.items()}
+        return {name: value for name, value in chosen.items() if value and value != self.default}
+
+
+def app_name(process):
+    """A program's file name as people know it."""
+    name = process.lower().removesuffix(".exe")
+    return {"winword": "Word", "powerpnt": "PowerPoint", "msedge": "Edge", "code": "VS Code", "windowsterminal": "Terminal"}.get(name, name.title())
+
 
 def tray_image(state):
     original = app_icon()
     if original is not None:
         if state in ("recording", "processing"):
-            color = "#c95a50" if state == "recording" else "#bf912f"
+            color = "#c8453b" if state == "recording" else "#c08a1e"
             marker = ImageDraw.Draw(original)
             marker.ellipse((43, 43, 62, 62), fill=color, outline="white", width=2)
         return original
     image = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
     draw = ImageDraw.Draw(image)
-    color = {"recording": "#c95a50", "processing": "#bf912f"}.get(state, GREEN)
+    color = {"recording": "#c8453b", "processing": "#c08a1e"}.get(state, GREEN)
     draw.rounded_rectangle((1, 1, 62, 62), radius=15, fill=color)
     for index, height in enumerate((15, 27, 37, 26, 15)):
         x = 12 + index * 8
@@ -87,7 +140,7 @@ class Notype:
         try:
             keys = load_keys(self.settings)
         except Exception:
-            keys = [os.environ.get("GROQ_API_KEY", ""), ""]
+            keys = [os.environ.get("GROQ_API_KEY", ""), "", ""]
         self.keys = [tk.StringVar(value=key) for key in keys]
         self.saved_keys = keys
         self.finished_at = self.watcher = None
@@ -97,18 +150,22 @@ class Notype:
         self.options["completed_setup"] = tk.BooleanVar(value=self.settings.completed_setup)
         self.model_widgets = {}
         self.scroll_canvases = {}
+        self.headers = {}
         self.setup_testing = None
         self.local_test_active = False
         self.onboarding = None
         self.latest_release = None
         self.recorder = None
-        self.processing = False
+        self.attempts, self.active = 0, None
+        self.current, self.waiting, self.retry_next = None, None, False
         self.mode = None
         self.timer = None
         self.release_timer = None
-        self.pending_start = None
+        self.pending_start = self.armed = None
         self.pending_mode = None
-        self.last_text = ""
+        self.last_text = self.last_spoken = ""
+        self.inserted = self.changes = None
+        self.rewriting = False
         self.preview = None
         self.history = []
         self.writer_target = None
@@ -125,24 +182,20 @@ class Notype:
         theme.size_window(root, (1040, 740), (900, 620))
         root.protocol("WM_DELETE_WINDOW", self.hide)
         self.build_ui()
-        self.overlay = RecordingOverlay(root)
+        self.overlay = LiveOverlay()
         self.clipboard = Clipboard(root, self.detail.set)
 
         try:
             self.shortcuts = get_shortcuts(self.settings)
         except ValueError:
-            try:  # The newest shortcut may clash with one the user chose before it existed.
-                self.shortcuts = get_shortcuts(replace(self.settings, ask="Disabled"))
-                self.settings.ask = "Disabled"
-                self.options["ask"].set("Disabled")
-            except ValueError:
-                self.shortcuts = get_shortcuts(Settings())
+            self.shortcuts = self.without_clashes()
         self.hotkey = Hotkey(self.messages, self.shortcuts)
         self.tray = pystray.Icon("Notype", tray_image("ready"), "Notype — Ready", pystray.Menu(
             pystray.MenuItem("Open Notype", lambda: self.messages.put(("show", None)), default=True),
             pystray.MenuItem("Settings", lambda: self.messages.put(("show_settings", None))),
             pystray.MenuItem("Start / stop dictation", lambda: self.messages.put(("toggle", None))),
             pystray.MenuItem("Copy latest transcript", lambda: self.messages.put(("copy_latest", None))),
+            pystray.MenuItem("Retry failed or cancelled dictation", lambda: self.messages.put(("retry", None))),
             pystray.MenuItem("Quit", lambda: self.messages.put(("quit", None))),
         ))
         threading.Thread(target=self.tray.run, daemon=True).start()
@@ -151,50 +204,89 @@ class Notype:
                 self.microphone.configure(self.settings.microphone, True)
             except (sd.PortAudioError, ValueError):
                 self.set_status("Microphone warmup unavailable", "Dictation will use normal microphone startup.")
+        self.microphone.setting = self.settings.microphone
+        threading.Thread(target=self.microphone.keep_ready, daemon=True).start()
+        threading.Thread(target=importlib.import_module, args=("uiautomation",), daemon=True).start()  # Slow the first time
         self.root.after(40, self.poll)
         self.root.bind_all("<MouseWheel>", self.scroll_settings, add="+")
 
+    def without_clashes(self):
+        """A newer shortcut may clash with one the user chose before it existed. The user's choice wins."""
+        plain = [{**item, "shortcut": ""} for item in self.settings.rewrites]
+        try:
+            shortcuts = get_shortcuts(replace(self.settings, rewrites=plain))
+            self.settings.rewrites = plain
+            return shortcuts
+        except ValueError:
+            pass
+        for names in (("undo",), ("ask",), ("undo", "ask")):
+            off = dict.fromkeys(names, "Disabled")
+            try:
+                shortcuts = get_shortcuts(replace(self.settings, **off))
+            except ValueError:
+                continue
+            for name in names:
+                setattr(self.settings, name, "Disabled")
+                self.options[name].set("Disabled")
+            return shortcuts
+        return get_shortcuts(Settings())
+
+    @property
+    def processing(self):
+        return self.active is not None
+
+    @processing.setter
+    def processing(self, value):
+        """Every attempt gets its own number, so a result that comes too late is recognized and ignored."""
+        self.attempts += value
+        self.active = self.attempts if value else None
+        if value:
+            self.current = None
+            self.rewriting = False
+        else:
+            self.finished_at = None
+
     def build_ui(self):
-        sidebar = ttk.Frame(self.root, style="Panel.TFrame", padding=px(14, 20, 14, 16))
-        sidebar.pack(side="left", fill="y")
-        brand = ttk.Frame(sidebar, style="Panel.TFrame")
-        brand.pack(fill="x", padx=px(6), pady=px(0, 18))
-        ttk.Label(brand, text="Notype", style="Panel.Title.TLabel").pack(anchor="w")
-        ttk.Label(brand, text="Stop typing. Start talking.", style="Panel.Hint.TLabel").pack(anchor="w")
+        top = ttk.Frame(self.root, padding=px(44, 10, 36, 0))
+        top.pack(fill="x")
+        theme.Mark(top).pack(side="left")
         main = ttk.Frame(self.root)
-        main.pack(side="left", fill="both", expand=True)
+        main.pack(fill="both", expand=True)
         # Pack before the pages so tall pages cannot push Save settings off the window.
-        self.footer = ttk.Frame(main, padding=px(28, 12, 24, 16))
-        self.save_button = theme.button(self.footer, "Save settings", self.save, "Primary.")
+        self.footer = theme.Slab(main, 22, (44, 0, 44, 16))
+        self.save_button = theme.button(self.footer.body, "Save settings", self.save, "Primary.")
         self.save_button.pack(side="right")
-        ttk.Label(self.footer, textvariable=self.detail, style="Hint.TLabel").pack(side="left")
+        ttk.Label(self.footer.body, textvariable=self.detail, style="Night.Hint.TLabel").pack(side="left")
         self.tabs = tabs = theme.Pages(main)
         tabs.flow = Flow(self.root)
-        home = self.tab(tabs, "Dictation", "\ue720")
-        writing = self.tab(tabs, "Letters", "\ue70f")
-        runs = self.tab(tabs, "Run log", "\ue81c")
-        voice = self.tab(tabs, "Voice Profile", "\ue77b", "What Notype has noticed about how you speak. These counts never leave your PC.")
-        self.voice_page = tabs.tabs()[-1]
-        general = self.tab(tabs, "General", "\ue713", "Shortcuts, your microphone and how text is inserted.")
-        self.general_page = tabs.tabs()[-1]
-        providers = self.tab(tabs, "Providers", "\ue774", "Audio and enabled text inputs go directly to the services you choose here.")
-        self.providers_page = tabs.tabs()[-1]
-        words = self.tab(tabs, "Prompts", "\ue8d2", "Teach Notype your vocabulary and how to clean up your words.")
-        advanced = self.tab(tabs, "Advanced", "\ue9e9", "Recording overlay, sounds, history and voice commands.")
-        theme.Navigation(sidebar, tabs, gap_before=(4,)).pack(fill="x")
-        self.runs_page = tabs.tabs()[2]
+        home = self.tab(tabs, "Home")
+        writing = self.tab(tabs, "Letters")
+        runs = self.tab(tabs, "Run log", "Run *log*")
+        voice = self.tab(tabs, "Voice", "Your *voice*", "What Notype has noticed about how you speak. These counts never leave your PC.")
+        words = self.tab(tabs, "Words", "Your *words*", "Names, snippets and rewrites. Changes here are saved at once.")
+        self.runs_page, self.voice_page, self.lists_page = tabs.tabs()[2:]
+        settings = [self.tab(tabs, title, "*Settings*", hint, "Settings") for title, hint in (
+            ("General", "Shortcuts, your microphone and how text is inserted."),
+            ("Providers", "Audio and enabled text inputs go directly to the services you choose here."),
+            ("Prompts", "How Notype cleans up and styles your words."),
+            ("Advanced", "Recording overlay, sounds, history and voice commands."))]
+        general, providers, prompts, advanced = settings
+        self.general_page, self.providers_page = tabs.tabs()[5:7]
+        theme.Navigation(top, tabs).pack(side="right")
+        for page in tabs.tabs()[5:]:
+            row = theme.Navigation(self.headers[page], tabs, "Settings")
+            row.pack(side="right", anchor="s")
+            row.move(page)
         self.root.bind("<Control-Tab>", lambda _event: tabs.navigation.step(1))
         self.root.bind("<Control-Shift-Tab>", lambda _event: tabs.navigation.step(-1))
-        theme.button(sidebar, "Quit Notype", self.close).pack(side="bottom", fill="x")
-        ttk.Label(sidebar, text="Free. Settings stay on this PC.\nNo Notype server.", style="Panel.Hint.TLabel").pack(
-            side="bottom", anchor="w", padx=px(6), pady=px(0, 12))
         tabs.on_select = self.page_changed
 
         self.build_home(home)
         self.build_voice(voice)
         self.build_general(general)
         self.build_providers(providers)
-        self.build_words(words)
+        self.build_lists(words)
+        self.build_prompts(prompts)
         self.build_advanced(advanced)
         self.typewriter = TypewriterDesk(writing, lambda message: messagebox.showerror("Notype", message))
         self.typewriter.flow = tabs.flow
@@ -206,51 +298,33 @@ class Notype:
     def page_changed(self, page):
         if page == self.voice_page:
             self.refresh_profile()
-        if page in self.scroll_canvases and page != self.voice_page:  # Its switches save themselves.
+        if page in self.scroll_canvases and page not in (self.voice_page, self.lists_page):  # These save themselves.
             self.footer.pack(side="bottom", fill="x", before=self.tabs)
         else:
             self.footer.pack_forget()
 
     def build_home(self, home):
-        hero = theme.panel(home)
-        top = ttk.Frame(hero, style="Inner.TFrame", padding=px(16, 12, 16, 12))
-        top.pack(fill="x")
-        self.wave = theme.Wave(top)
-        self.wave.pack(side="left", padx=px(0, 16))
+        self.wave = theme.Hero(home, self.status, self.detail)
+        self.wave.pack(fill="x")
+        self.refresh_shortcut_label()
+        panel = theme.Slab(home, 40, (44, 0, 44, 14))
+        panel.pack(fill="both", expand=True, pady=px(8, 0))
+        # The keys share the window's height with the words, down to the smallest window.
+        home.bind("<Configure>", lambda event: self.wave.configure(height=max(px(190), min(px(420), round(event.height * .5)))))
+        body = panel.body
+        top = ttk.Frame(body, style="Night.TFrame")
+        top.pack(fill="x", pady=px(0, 6))
+        theme.headline(top, "You *just* said", 34).pack(side="left")
         self.record_button = theme.button(top, "Try it here", self.record_test, "Primary.")
-        self.record_button.pack(side="right", padx=px(16, 0))
-        words = ttk.Frame(top, style="Inner.TFrame")
-        words.pack(side="left", fill="x", expand=True)
-        theme.label(words, "", "Status.", textvariable=self.status).pack(anchor="w")
-        theme.wrapped(words, "", "", textvariable=self.detail).pack(fill="x", pady=px(2, 0))
-        ttk.Frame(hero, style="Line.TFrame", height=1).pack(fill="x", padx=px(16))
-        shortcuts = ttk.Frame(hero, style="Inner.TFrame", padding=px(16, 11, 16, 7))
-        shortcuts.pack(fill="x")
-        self.keycaps = {}
-        for column, (title, name) in enumerate((("Hold to talk", "hold"), ("Tap to toggle", "toggle"), ("Paste again", "paste"))):
-            shortcuts.columnconfigure(column, weight=1, uniform="shortcut")
-            theme.label(shortcuts, title, "Hint.").grid(row=0, column=column, sticky="w", pady=px(0, 4))
-            self.keycaps[name] = theme.Keycaps(shortcuts, getattr(self.settings, name))
-            self.keycaps[name].grid(row=1, column=column, sticky="w")
-
-        # A grid shares a shortage of height, so neither list disappears in a small window.
-        body = ttk.Frame(home)
-        body.pack(fill="both", expand=True)
-        body.columnconfigure(0, weight=1)
-        body.rowconfigure(1, weight=3, minsize=px(48))
-        body.rowconfigure(4, weight=1, minsize=px(36))
-        theme.label(body, "Latest transcript", "Heading.").grid(row=0, sticky="w", pady=px(0, 8))
-        self.transcript = theme.text(body, 4, (SANS, 12))
-        self.transcript.master.grid(row=1, sticky="nsew")
-        actions = ttk.Frame(body)
-        actions.grid(row=2, sticky="ew", pady=px(10, 0))
-        theme.button(actions, "Copy", self.copy).pack(side="left")
-        theme.button(actions, "Clear", self.clear).pack(side="left", padx=px(8))
-        theme.button(actions, "Minimize to tray", self.hide).pack(side="right")
-        theme.label(body, "Session history", "Heading.").grid(row=3, sticky="w", pady=px(16, 8))
-        self.history_list = theme.listbox(body, 4)
-        self.history_list.master.grid(row=4, sticky="nsew")
-        self.history_list.bind("<<ListboxSelect>>", self.select_history)
+        self.record_button.pack(side="right")
+        theme.button(top, "Clear", self.clear).pack(side="right", padx=px(8))
+        latest = ttk.Frame(body, style="Night.TFrame")
+        latest.pack(fill="x", pady=px(0, 8))
+        theme.button(latest, "Copy", self.copy, "Mint.").pack(side="right", anchor="n", padx=px(16, 0))
+        self.transcript = theme.text(latest, 2, (SANS, 14), "What you say appears here, ready to copy. It stays until you quit Notype.")
+        self.transcript.master.pack(side="left", fill="x", expand=True)
+        self.history_list = theme.Said(body, self.select_history, self.copy)
+        self.history_list.pack(fill="both", expand=True)
 
     def build_voice(self, page):
         self.voice_view = ProfilePage(page, self.profile)
@@ -311,22 +385,27 @@ class Notype:
         self.entry(card, "Hold to talk", "hold", "Record while the keys are down.")
         self.entry(card, "Tap to toggle", "toggle", "Press once to start and again to stop.")
         self.entry(card, "Paste again", "paste", "Insert the latest dictation once more.")
+        self.entry(card, "Undo the cleanup", "undo", "Swap the text just inserted with the words you said, and back again.")
         self.entry(card, "Ask Notype", "ask", "Say “reply that I'll be late” or “find what I said about the budget”. You see a draft first.")
         self.check(card, "Double-tap to lock", "double_tap", "Double-tap the hold shortcut to keep recording hands-free.")
         card = theme.section(page, "Microphone")
-        devices = ["Default"]
-        try:
-            devices += [f"{index}: {device['name']}" for index, device in enumerate(sd.query_devices())
-                        if device["max_input_channels"] > 0]
-        except sd.PortAudioError:
-            pass
-        self.combo(card, "Input device", "microphone", devices)
         row = card.row("Windows microphone access", "Desktop apps must be allowed to use the microphone.")
         row.add(theme.button(row.card, "Open privacy settings", lambda: os.startfile("ms-settings:privacy-microphone")))
+        self.options["microphone"] = tk.StringVar(value=self.settings.microphone)
+        self.picker(page, card, "Preferred microphones", "The first one that is connected is used, then the Windows default.",
+                    self.options["microphone"], self.microphone_names)
+        card = theme.section(page, "Languages")
+        spoken = tk.StringVar(value="\n".join(NAMES.get(code, code) for code in listed(self.settings.languages)) or "Default")
+        chosen = lambda text: [name for name in text.splitlines() if name != "Default"]
+        self.options["languages"] = SimpleNamespace(
+            get=lambda: ", ".join(CODES.get(name.casefold(), name) for name in chosen(spoken.get())))
+        self.picker(page, card, "Languages you speak", "With several, Notype detects which one you are speaking each time.",
+                    spoken, lambda: sorted(NAMES.values()), "Any language", chosen)
         card = theme.section(page, "Writing")
-        self.check(card, "Preserve exact wording", "exact", "Skip cleanup and insert what you said.")
-        self.combo(card, "Hold cleanup", "hold_cleanup", ("Global", "Exact wording", "Cleanup"))
-        self.combo(card, "Toggle cleanup", "toggle_cleanup", ("Global", "Exact wording", "Cleanup"))
+        self.combo(card, "Cleanup strength", "cleanup_level", LEVELS,
+                   "None keeps your exact words. Light fixes slips. Medium tightens. High may restructure to be brief.")
+        self.combo(card, "Hold to talk uses", "hold_cleanup", ("Global", *LEVELS), "Global follows the strength above.")
+        self.combo(card, "Tap to toggle uses", "toggle_cleanup", ("Global", *LEVELS))
         card = theme.section(page, "Text insertion")
         self.combo(card, "Method", "insertion_method", ("Automatic", "Unicode typing", "Clipboard paste"))
         self.check(card, "Return to the original field", "original_field", "Insert where you started, when it is still available.")
@@ -337,7 +416,8 @@ class Notype:
         self.combo(card, "Edit invocation", "edit_style", ("Automatic", "Manual"))
         self.combo(card, "Manual Edit extra modifier", "edit_modifier", ("Win", "Shift", "Ctrl", "Alt"))
         card = theme.section(page, "Context", "Improves names and technical terms. Everything here is sent to your configured models.")
-        self.check(card, "Allow nearby text to be sent for cleanup", "context")
+        self.check(card, "Allow nearby text to be sent for cleanup", "context",
+                   "In code editors this also matches spoken file names, such as “app dot py”, to the ones on screen.")
         self.check(card, "Allow active-window screenshots", "vision_context", "Sent to the vision model.")
         self.check(card, "Allow desktop screenshot fallback", "desktop_fallback", "Used only when a window capture fails.")
 
@@ -346,13 +426,17 @@ class Notype:
         self.key_entry(card, "API key", self.keys[0])
         self.entry(card, "API base URL", "transcription_url")
         self.entry(card, "Model", "transcription_model")
-        self.entry(card, "Spoken language code", "transcription_language", "Optional, for example en.")
         self.check(card, "Stream transcription in real time", "realtime_streaming", "When your provider supports it.")
         self.entry(card, "Realtime transcription model", "realtime_model")
-        self.number(card, "Audio upload limit (MB)", "max_audio_mb", 1, 100)
+        self.number(card, "Audio upload limit (MB)", "max_audio_mb", 1, 100, hint="Longer recordings are sent in parts.")
         row = card.row("Provider connection", "Validates the key and loads the available speech models.")
         row.add(theme.button(row.card, "Validate", lambda: self.load_models("speech")))
         row.add(theme.button(card, "Get a free Groq key", lambda: webbrowser.open("https://console.groq.com/keys")))
+        card = theme.section(page, "Backup speech service", "Used by itself when the main service is down, too slow or over its limit. "
+                             "It may be a server on this PC. Leave the address empty to do without.")
+        self.entry(card, "API base URL", "backup_url", "For example http://localhost:8000/v1.")
+        self.key_entry(card, "API key", self.keys[2], "Never sent to another service.")
+        self.entry(card, "Model", "backup_model")
         card = theme.section(page, "Text cleanup and editing")
         self.key_entry(card, "API key", self.keys[1], "Optional. The speech key is used for the same URL.")
         self.entry(card, "API base URL", "cleanup_url")
@@ -364,16 +448,71 @@ class Notype:
         card = theme.section(page, "Credentials")
         self.check(card, "Remember API keys", "remember_keys", "Stored in Windows Credential Manager.")
 
-    def build_words(self, page):
+    def build_lists(self, page):
+        theme.label(page, "Names and terms", "Heading.").pack(anchor="w", pady=px(4, 2))
+        theme.wrapped(page, "Spellings Notype should know. Fill in the first box only to always replace what is heard.", "Hint.").pack(
+            fill="x", pady=px(0, 8))
+        self.words = EntryList(page, "word", (("Heard as (optional)", "line"), ("Write it as", "line")),
+                               dictionary.entries(self.settings.vocabulary), self.save_words, importing="either")
+        theme.label(page, "Snippets", "Heading.").pack(anchor="w", pady=px(4, 2))
+        theme.wrapped(page, "Say a few words, get a longer text, alone or in the middle of a sentence. It is inserted exactly and never "
+                      "sent to a provider.", "Hint.").pack(fill="x", pady=px(0, 8))
+        self.snippets = EntryList(page, "snippet", (("When you say", "line"), ("Insert", "text")), macro_rows(self.settings.macros),
+                                  lambda rows: self.save_now(macros=rows_to_macros(rows)), importing="both")
+        theme.label(page, "Rewrites", "Heading.").pack(anchor="w", pady=px(4, 2))
+        theme.wrapped(page, "Select text in any app and press the shortcut. You see what changed, with Undo.", "Hint.").pack(
+            fill="x", pady=px(0, 8))
+        self.rewrites = EntryList(page, "rewrite", (("Name", "line"), ("Instruction", "text"), ("Shortcut (optional)", "shortcut")),
+                                  [(item["name"], item["instruction"], item["shortcut"]) for item in self.settings.rewrites],
+                                  lambda rows: self.save_now(rewrites=[dict(zip(("name", "instruction", "shortcut"), row)) for row in rows]),
+                                  record=self.capture_shortcut)
+
+    def capture_shortcut(self, parent, variable):
+        """Record a shortcut without the current shortcuts acting on the same keys."""
+        self.hotkey.close()
+
+        def resume():
+            self.hotkey = Hotkey(self.messages, self.shortcuts)
+        ShortcutCapture(parent, variable, resume)
+
+    def save_words(self, rows):
+        text = rows if isinstance(rows, str) else dictionary.rows_to_text(rows)
+        self.save_now(vocabulary=text)
+        self.words.show(dictionary.entries(text))
+
+    def save_now(self, **changes):
+        """Save one part of the settings at once. Raises ValueError with a message for the user."""
+        settings = replace(self.settings, **changes)
+        settings.validate()
+        shortcuts = get_shortcuts(settings)
+        try:
+            settings.save()
+        except OSError:
+            raise ValueError("Could not save this change.") from None
+        self.settings = settings
+        if shortcuts != self.shortcuts:
+            self.hotkey.close()
+            self.shortcuts = shortcuts
+            self.hotkey = Hotkey(self.messages, shortcuts)
+
+    def build_prompts(self, page):
         card = theme.section(page, "Language")
         self.entry(card, "Output language", "language", "Leave blank to keep the language you speak.")
-        self.vocabulary = self.editor(page, "Custom vocabulary",
-                                      "Names and terms, one per line. To always replace a spelling, write: heard => Correct.",
-                                      5, self.settings.vocabulary)
         card = theme.section(page, "Writing help")
         self.check(card, "Format by meaning", "smart_format", "Lists, paragraphs, times and amounts, laid out as you mean them.")
-        self.check(card, "Match each app's tone", "match_tone", "Relaxed in chats, complete in email, precise in code editors.")
+        self.check(card, "Match each app's style", "match_tone", "Uses the styles below, and careful rules for prompts to AI apps.")
         self.check(card, "Write Hindi in English letters", "roman_script", "Keeps mixed Hindi and English as you speak it: “kal milte hain”.")
+        card = theme.section(page, "Style for each kind of app", "Choose a style, or type your own words, such as “short and warm, British spelling”. "
+                             "The second box sets the cleanup strength there.")
+        styles, levels = {}, {}
+        for kind, label in PLACES.items():
+            styles[kind] = tk.StringVar(value=self.settings.styles.get(kind, "Automatic"))
+            levels[kind] = tk.StringVar(value=self.settings.place_levels.get(kind, "Usual"))
+            row = card.row(label)
+            row.add(theme.combobox(card, levels[kind], ("Usual", *LEVELS), state="readonly", width=8))
+            row.add(theme.combobox(card, styles[kind], ("Automatic", *STYLES), width=30))
+        self.options["styles"], self.options["place_levels"] = Choices(styles, "Automatic"), Choices(levels, "Usual")
+        self.build_groups(page)
         self.prompt = self.editor(page, "Custom cleanup prompt", "Leave empty to use Notype's default.", 5, self.settings.prompt)
         self.prompt_date = tk.StringVar(value=self.settings.prompt_modified or "Default · 2026-10-10")
         self.prompt_actions(page, self.prompt, self.prompt_date, CLEANUP_PROMPT, "Default cleanup prompt")
@@ -385,6 +524,42 @@ class Notype:
         row = card.row("Prompt test", "Try your prompts on a sample before you use them.")
         row.add(theme.button(row.card, "Test prompts…", lambda: PromptLab(self)))
 
+    def build_groups(self, page):
+        """The user's own app groups. They win over the ones Notype knows."""
+        groups = dict(self.settings.app_groups)
+        self.options["app_groups"] = SimpleNamespace(get=lambda: dict(groups))
+        name, kind = tk.StringVar(), tk.StringVar(value=PLACES["work"])
+        kinds = {label: place for place, label in PLACES.items()}
+        card = theme.section(page, "Your apps", "Put an app in a group yourself. For a website, type words from its tab's title.")
+        row = card.row("App or website")
+        row.add(theme.button(card, "Add", lambda: add()))
+        row.add(theme.combobox(card, kind, tuple(kinds), state="readonly", width=15))
+        menu = row.add(theme.combobox(card, name, (), width=24))
+        menu.configure(postcommand=lambda: menu.configure(values=sorted({app.name for app in running_apps()} - set(BROWSERS), key=str.lower)))
+        items = theme.listbox(page, 3)
+        items.master.pack(fill="x", pady=px(0, 8))
+
+        def show():
+            items.delete(0, "end")
+            for app, place in groups.items():
+                items.insert("end", f"{app}  →  {PLACES[place]}")
+
+        def add():
+            app = name.get().strip()
+            if app:
+                for old in [old for old in groups if old.lower() == app.lower()]:
+                    del groups[old]
+                groups[app] = kinds[kind.get()]
+                name.set("")
+                show()
+
+        def remove():
+            for index in items.curselection():
+                del groups[list(groups)[index]]
+            show()
+        theme.button(page, "Remove", remove).pack(anchor="w", pady=px(0, 18))
+        show()
+
     def build_advanced(self, page):
         card = theme.section(page, "Recording overlay")
         self.check(card, "Show recording overlay", "show_overlay")
@@ -392,6 +567,7 @@ class Notype:
         self.combo(card, "Display", "overlay_display", ("Active display", "Primary display", *monitors().keys()))
         self.check(card, "Show recording timer", "show_timer")
         card = theme.section(page, "Recording")
+        self.number(card, "Longest recording (minutes)", "max_minutes", 1, 60)
         self.number(card, "Shortcut start delay (ms)", "start_delay", 0, 500, 25)
         self.check(card, "Keep the microphone ready between dictations", "warm_microphone")
         self.check(card, "Mute playback during dictation", "mute_audio")
@@ -401,25 +577,26 @@ class Notype:
         card = theme.section(page, "Voice commands")
         self.check(card, "Voice routing", "voice_routing", "Say “type in Notepad” or “search on Google”.")
         self.check(card, "Say “press enter” to submit", "press_enter", "Presses Enter after the text is inserted.")
-        self.macros = self.editor(page, "Voice macros", "One command => replacement per line. Use \\n for a new line.", 5, self.settings.macros)
         card = theme.section(page, "History and privacy")
         self.check(card, "Save run history locally", "save_history", "Encrypted for this Windows user. Turning it off offers to delete saved runs.")
         self.check(card, "Retain captured audio", "retain_audio", "For playback and retries. Turning it off offers to remove saved audio.")
         self.check(card, "Retain selected text and context", "retain_context", "For retries. Turning it off offers to remove saved context.")
         self.number(card, "Maximum retained runs", "history_limit", 5, 100, 5)
         self.number(card, "Context screenshot size (px)", "context_dimension", 480, 2048, 128)
-        card = theme.section(page, "Startup and updates")
+        card = theme.section(page, "Startup and updates", "Notype is free, has no server and keeps its settings on this PC.")
         self.check(card, "Launch in the tray when I sign in", "launch_at_login")
         self.check(card, "Automatically check for official updates", "auto_update_checks")
         row = card.row("Notype for Windows", f"Source version {current_version()}")
         row.add(theme.button(row.card, "Check for updates", lambda: self.check_update(True)))
         row.add(theme.button(row.card, "Copy build information", self.copy_build_info))
+        row = card.row("Quit Notype", "Closing the window keeps Notype running beside the clock.")
+        row.add(theme.button(row.card, "Quit", self.close))
 
     def build_runs(self, runs):
         self.run_query = tk.StringVar()
         theme.search(runs, self.run_query).pack(fill="x", pady=px(0, 8))
         self.run_query.trace_add("write", lambda *_: self.refresh_runs())
-        self.run_list = theme.listbox(runs, 5)
+        self.run_list = theme.listbox(runs, 5, "No saved dictations to show. Notype keeps them only while “Save run history locally” is on, in Advanced.")
         self.run_list.master.pack(fill="x")
         self.run_list.bind("<<ListboxSelect>>", lambda _event: self.show_run())
         self.run_status = tk.StringVar()
@@ -458,22 +635,24 @@ class Notype:
         self.run_raw, self.run_clean = editors
         self.refresh_runs()
 
-    def tab(self, tabs, title, icon, hint=None):
-        """A page in the sidebar. Pages with a hint are scrolling settings pages."""
+    def tab(self, tabs, title, heading=None, hint=None, group=""):
+        """A page in the navigation. Pages with a hint are scrolling settings pages."""
         container = ttk.Frame(tabs)
-        tabs.add(container, title, icon)
-        if title == "Letters":
-            page = ttk.Frame(container, padding=px(20, 20, 24, 18))
+        tabs.add(container, title, group)
+        if heading is None:  # These open with their own first line.
+            page = ttk.Frame(container, padding=0 if title == "Home" else px(44, 14, 44, 22))
             page.pack(fill="both", expand=True)
             return page
-        header = ttk.Frame(container, padding=px(28, 18, 24, 12))
+        header = self.headers[container] = ttk.Frame(container, padding=px(40, 12, 36, 12))
         header.pack(fill="x")
-        ttk.Label(header, text=title, style="Title.TLabel").pack(anchor="w")
+        words = ttk.Frame(header)
+        words.pack(side="left", fill="x", expand=True)
+        theme.headline(words, heading, 58).pack(anchor="w")
         if hint is None:
-            page = ttk.Frame(container, padding=px(28, 0, 24, 22))
+            page = ttk.Frame(container, padding=px(44, 0, 44, 22))
             page.pack(fill="both", expand=True)
             return page
-        theme.wrapped(header, hint, "Hint.").pack(fill="x")
+        theme.wrapped(words, hint, "Hint.").pack(fill="x", padx=px(4, 0))
         canvas = theme.ScrollPage(container)
         self.scroll_canvases[container] = canvas
         return canvas.page
@@ -492,15 +671,15 @@ class Notype:
         row = parent.row(label, hint)
         variable = tk.StringVar(value=getattr(self.settings, name))
         self.options[name] = variable
-        if name in ("hold", "toggle", "paste", "ask"):
+        if name in SHORTCUTS:
             row.add(theme.button(row.card, "Record", lambda: self.record_shortcut(name)))
         if name.endswith("_model"):
-            defaults = ("whisper-large-v3", "whisper-large-v3-turbo") if name == "transcription_model" else (
+            defaults = ("whisper-large-v3", "whisper-large-v3-turbo") if name in ("transcription_model", "backup_model") else (
                 "openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b")
             widget = theme.combobox(parent, variable, defaults, width=32)
             self.model_widgets[name] = widget
         else:
-            widget = theme.entry(parent, variable, width=24 if name in ("hold", "toggle", "paste", "ask") else 34)
+            widget = theme.entry(parent, variable, width=24 if name in SHORTCUTS else 34)
         row.add(widget)
 
     def combo(self, parent, label, name, values, hint=None):
@@ -513,12 +692,59 @@ class Notype:
         self.options[name] = variable
         parent.switch(label, variable, hint)
 
-    def number(self, parent, label, name, low, high, increment=1):
+    def microphone_names(self):
+        try:
+            return self.microphone.labels()
+        except (sd.PortAudioError, OSError):
+            return []
+
+    def picker(self, page, card, label, hint, variable, available, empty="Windows default", read=preferred):
+        """An ordered list that the user fills from a menu. The variable holds one item per line."""
+        choice = tk.StringVar()
+        row = card.row(label, hint)
+        row.add(theme.button(card, "Add", lambda: change(add)))
+        menu = row.add(theme.combobox(card, choice, (), state="readonly", width=30))
+        menu.configure(postcommand=lambda: menu.configure(values=available()))
+        items = theme.listbox(page, 3)
+        items.master.pack(fill="x", pady=px(0, 8))
+        buttons = ttk.Frame(page)
+        buttons.pack(fill="x", pady=px(0, 18))
+
+        def change(edit):
+            chosen, index = read(variable.get()), (items.curselection() or (None,))[0]
+            if edit is add or index is not None and chosen:
+                index = edit(chosen, index)
+                variable.set("\n".join(chosen) or "Default")
+                items.selection_set(max(0, min(index, len(chosen) - 1)))
+
+        def add(chosen, _index):
+            if choice.get() and choice.get() not in chosen:
+                chosen.append(choice.get())
+            return len(chosen) - 1
+
+        def move(chosen, index):
+            chosen.insert(max(0, index - 1), chosen.pop(index))
+            return index - 1
+
+        def remove(chosen, index):
+            chosen.pop(index)
+            return index
+
+        def show(*_):
+            items.delete(0, "end")
+            for item in read(variable.get()) or [empty]:
+                items.insert("end", item)
+        theme.button(buttons, "Move up", lambda: change(move)).pack(side="left")
+        theme.button(buttons, "Remove", lambda: change(remove)).pack(side="left", padx=px(8))
+        variable.trace_add("write", show)
+        show()
+
+    def number(self, parent, label, name, low, high, increment=1, hint=None):
         variable = tk.IntVar(value=getattr(self.settings, name))
         self.options[name] = variable
-        row = parent.row(label)
+        row = parent.row(label, hint)
         row.add(ttk.Spinbox(parent, from_=low, to=high, increment=increment, textvariable=variable, width=7, font=(SANS, 10),
-                            style="Card.TSpinbox"))
+                            style="TSpinbox"))
         return row
 
     def key_entry(self, parent, label, variable, hint=None):
@@ -601,7 +827,7 @@ class Notype:
         window = tk.Toplevel(self.root)
         window.title(title)
         window.geometry("{}x{}".format(*px(680, 520)))
-        window.configure(background=theme.CREAM)
+        window.configure(background=theme.PAGE)
         editor = theme.text(window, 12)
         editor.insert("1.0", text)
         editor.configure(state="disabled")
@@ -668,8 +894,7 @@ class Notype:
                                  "Use Clear all in Run log to try again.")
 
     def refresh_shortcut_label(self):
-        for name, caps in self.keycaps.items():
-            caps.show(getattr(self.settings, name))
+        self.wave.show(self.settings.hold, self.settings.toggle, self.settings.paste)
 
     def save(self):
         if self.recorder or self.processing or self.pending_start is not None:
@@ -677,8 +902,7 @@ class Notype:
             return
         try:
             settings = replace(self.settings, **{name: variable.get() for name, variable in self.options.items()},
-                               vocabulary=self.vocabulary.get("1.0", "end-1c"),
-                               prompt=self.prompt.get("1.0", "end-1c"), macros=self.macros.get("1.0", "end-1c"),
+                               prompt=self.prompt.get("1.0", "end-1c"),
                                context_prompt=self.context_prompt.get("1.0", "end-1c"))
             if settings.prompt != self.settings.prompt:
                 settings.prompt_modified = datetime.now().date().isoformat() if settings.prompt else ""
@@ -699,14 +923,14 @@ class Notype:
             messagebox.showerror("Notype", "Could not save preferences or credentials.")
             return
         previous, self.settings = self.settings, settings
-        self.saved_keys = keys if settings.remember_keys else ["", ""]
+        self.saved_keys = keys if settings.remember_keys else ["", "", ""]
         self.prompt_date.set(settings.prompt_modified or "Default · 2026-10-10")
         self.context_date.set(settings.context_prompt_modified or "Default · 2026-02-24")
         self.offer_cleanup(previous)
         self.refresh_runs()
         try:
             self.microphone.configure(settings.microphone, settings.warm_microphone)
-        except (sd.PortAudioError, ValueError):
+        except (sd.PortAudioError, ValueError, OSError):
             self.set_status("Microphone warmup unavailable", "Check the selected microphone.")
         self.refresh_shortcut_label()
         if shortcuts != self.shortcuts:
@@ -746,20 +970,18 @@ class Notype:
         self.transcript.delete("1.0", "end")
         self.last_text = ""
         self.history.clear()
-        self.history_list.delete(0, "end")
+        self.history_list.fill(())
 
-    def copy(self):
-        text = self.transcript.get("1.0", "end-1c")
+    def copy(self, text=None):
+        text = text or self.transcript.get("1.0", "end-1c")
         if text:
             self.root.clipboard_clear()
             self.root.clipboard_append(text)
 
-    def select_history(self, _event):
-        selected = self.history_list.curselection()
-        if selected:
-            self.last_text = self.history[selected[0]]
-            self.transcript.delete("1.0", "end")
-            self.transcript.insert("1.0", self.last_text)
+    def select_history(self, index):
+        self.last_text = self.history[index][0]
+        self.transcript.delete("1.0", "end")
+        self.transcript.insert("1.0", self.last_text)
 
     def writer_focused(self):
         editor = self.typewriter.focused_editor()
@@ -884,7 +1106,7 @@ class Notype:
         window = tk.Toplevel(self.root)
         window.title("Saved run context")
         window.geometry("{}x{}".format(*px(680, 500)))
-        window.configure(background=theme.CREAM)
+        window.configure(background=theme.PAGE)
         details = theme.text(window, 12, (SANS, 10))
         details.insert("1.0", "Selected text\n" + run.selected + "\n\nNearby context\n" + run.nearby +
                        "\n\nVocabulary\n" + run.vocabulary + "\n\nCleanup prompt\n" + run.prompt +
@@ -937,23 +1159,64 @@ class Notype:
                            vocabulary=run.vocabulary or self.settings.vocabulary,
                            prompt=run.prompt or self.settings.prompt,
                            context_prompt=run.context_prompt or self.settings.context_prompt)
-        speech_key, cleanup_key = [key.get().strip() for key in self.keys]
-        if settings.cleanup_url == settings.transcription_url and not cleanup_key:
-            cleanup_key = speech_key
+        speech_key, cleanup_key, backup_key = self.provider_keys(settings)
         self.processing = True
+        attempt = self.active
         self.set_status("Retrying run", "Processing saved data without inserting text.", "processing")
         def retry():
             try:
                 snapshot = Snapshot(selected=run.selected, nearby=run.nearby, image=run.image)
                 if audio:
-                    result = process_audio(run.recording(), settings, speech_key, cleanup_key, snapshot, run.preference)
+                    result = process_audio(run.recording(), settings, speech_key, cleanup_key, snapshot, run.preference,
+                                           backup_key=backup_key)
                 else:
                     result = process_text(run.raw, settings, cleanup_key, snapshot, run.preference)
-                self.messages.put(("retry_result", replace(run, raw=result.raw, text=result.text,
-                                                           status=result.warning or "Retry completed")))
-            except (ProviderError, ValueError):
-                self.messages.put(("error", "Retry failed. The saved run is still available."))
+                self.messages.put(("retry_result", (attempt, replace(run, raw=result.raw, text=result.text,
+                                                                     status=result.warning or "Retry completed"))))
+            except Exception:
+                self.messages.put(("error", (attempt, "Retry failed. The saved run is still available.", None)))
         threading.Thread(target=retry, daemon=True).start()
+
+    def provider_keys(self, settings):
+        """The current keys. A key is shared only between services at the same address."""
+        speech, cleanup, backup = [key.get().strip() for key in self.keys]
+        return (speech, cleanup or (speech if settings.cleanup_url == settings.transcription_url else ""),
+                backup or (speech if settings.backup_url == settings.transcription_url else ""))
+
+    def keep(self, dictation, title, action):
+        """Hold a recording that was not finished, so its words are not lost, and say how to get it back."""
+        for sender in (dictation.ahead, dictation.recorder.realtime):
+            if sender:
+                sender.cancel()
+        dictation.ahead = dictation.recorder.realtime = None
+        dictation.kept_at = time.monotonic()
+        self.waiting, self.retry_next = dictation, True
+        self.overlay.hide()
+        self.overlay.notice(title, self.paste_hint(action, "Retry from the tray menu"), dictation.snapshot.target, self.settings)
+
+    def paste_hint(self, action, otherwise):
+        return otherwise if self.settings.paste.casefold() == "disabled" else f"{self.settings.paste} {action}"
+
+    def retry_waiting(self):
+        """Finish the kept recording where it was meant to go, with the providers as they are set up now."""
+        dictation = self.waiting
+        if dictation is None or self.processing or self.recorder is not None:
+            return
+        dictation.settings = replace(dictation.settings, **{name: getattr(self.settings, name) for name in CONNECTION})
+        dictation.keys = self.provider_keys(dictation.settings)
+        self.writer_target, self.original_control = dictation.writer_target, dictation.control
+        self.overlay.show(dictation.snapshot.target, self.settings, "processing")
+        self.begin_processing(dictation)
+
+    def begin_processing(self, dictation):
+        self.processing = True
+        self.current = dictation
+        self.local_test_active = dictation.local_test
+        self.finished_at = time.perf_counter()
+        threading.Thread(target=self.process, args=(dictation, self.active), daemon=True).start()
+        if self.settings.preserve_clipboard and self.settings.insertion_method != "Unicode typing":
+            threading.Thread(target=self.clipboard.remember, daemon=True).start()
+        self.set_status("Transcribing", "Processing your recording…", "processing")
 
     def request_start(self, mode, target, manual=False, ask=False):
         if self.pending_start is not None:
@@ -964,6 +1227,12 @@ class Notype:
         delay = max(self.settings.start_delay, minimum_delay)
         if delay:
             self.pending_mode = mode
+            if not self.settings.start_delay:  # Another key can still make this a Windows shortcut, but the first word may be coming.
+                self.overlay.show(target, self.settings)
+                try:
+                    self.armed = self.microphone.start(self.settings.microphone, self.settings.max_minutes)
+                except (sd.PortAudioError, ValueError, OSError):
+                    pass  # start() tries again and explains.
             self.pending_start = self.root.after(delay, self.start, mode, target, manual, False, ask)
         else:
             self.start(mode, target, manual, ask=ask)
@@ -972,6 +1241,14 @@ class Notype:
         if self.pending_start is not None:
             self.root.after_cancel(self.pending_start)
         self.pending_start = self.pending_mode = None
+        self.disarm()
+
+    def disarm(self):
+        """Drop a recording that never became a dictation."""
+        armed, self.armed = self.armed, None
+        if armed:
+            self.microphone.end(armed)
+        self.overlay.hide()
 
     def cancel_modifier_hold(self):
         if self.pending_mode == "hold" and self.hold_binding and not self.hold_binding.key:
@@ -979,27 +1256,65 @@ class Notype:
             return
         if self.recorder is None or self.mode != "hold" or not self.hold_binding or self.hold_binding.key:
             return
+        self.cancel("Cancelled by another key", quiet=not self.recorder.heard)
+
+    def cancel(self, title="Cancelled", quiet=False):
+        """Stop at once and type nothing. What was recorded or written can still be brought back."""
+        recording = self.recorder is not None
+        if not recording and not self.processing:
+            return
+        dictation = self.stop_recording() if recording else self.current
+        self.processing = self.local_test_active = False
+        self.writer_target = self.original_control = None
+        if self.setup_testing is not None:
+            self.setup_testing.set("Cancelled. You can try again.")
+        if recording:
+            threading.Thread(target=dictation.recorder.stop, daemon=True).start()
+        self.set_status("Ready to dictate", title + ". Nothing was typed.")
+        if quiet or not dictation or dictation.delivered or not dictation.recorder.chunks:
+            self.overlay.hide()
+            for sender in (dictation.ahead, dictation.recorder.realtime) if dictation else ():
+                if sender:
+                    sender.cancel()
+            if not quiet:
+                written = not recording and not self.rewriting and self.last_text
+                self.overlay.notice(title, self.paste_hint("inserts your text", "Copy it from Notype") if written else
+                                    "Nothing was typed", None, self.settings)
+            return
+        self.keep(dictation, title, "brings it back")
+
+    @staticmethod
+    def recording_note(recorder):
+        """What the user should know while still speaking."""
+        if recorder.silent():
+            return "We can't hear you"
+        if recorder.ending():
+            return "Less than a minute left"
+        return f"Using {recorder.fallback}" if recorder.fallback and recorder.seconds() < 4 else ""
+
+    def stop_recording(self):
+        """Detach the recording from the microphone, the shortcut timers and the playback mute."""
         for timer in (self.timer, self.release_timer):
             if timer is not None:
                 self.root.after_cancel(timer)
         self.timer = self.release_timer = None
         recorder, self.recorder = self.recorder, None
-        self.mode = None
-        self.session = None
-        self.writer_target = self.original_control = None
         self.microphone.detach(recorder)
-        if recorder.realtime:
-            recorder.realtime.cancel()
-        try:
-            recorder.stop()
-        except sd.PortAudioError:
-            pass
+        self.mode = None
         self.audio_mute.end()
-        self.overlay.hide()
-        self.set_status("Ready to dictate", "Modifier-only dictation was cancelled by another key.")
+        dictation, self.session = self.session, None
+        return dictation
 
     def start(self, mode, target, manual=False, local_test=False, ask=False):
         self.pending_start = self.pending_mode = None
+        if not self.armed:
+            self.overlay.show(target, self.settings)
+        self.begin(mode, target, manual, local_test, ask)
+        if self.recorder is None:
+            self.disarm()
+
+    def begin(self, mode, target, manual, local_test, ask):
+        self.close_changes()
         if self.watcher:
             self.watcher.stop()
         if mode == "hold" and (not self.hold_binding or not self.hold_binding.pressed()):
@@ -1017,14 +1332,12 @@ class Notype:
         except ValueError as error:
             self.set_status("Settings need attention", str(error))
             return
-        speech_key, cleanup_key = [key.get().strip() for key in self.keys]
+        keys = speech_key, cleanup_key, backup_key = self.provider_keys(settings)
         if settings.transcription_url == "https://api.groq.com/openai/v1" and not speech_key:
             self.set_status("API key required", "Enter your Groq API key on the Providers page.")
             self.show()
             self.tabs.select(self.providers_page)
             return
-        if settings.cleanup_url == settings.transcription_url and not cleanup_key:
-            cleanup_key = speech_key
         self.writer_target = None
         if not local_test and target is None and self.writer_focused():
             self.snapshot = self.writer_snapshot(settings)
@@ -1032,19 +1345,19 @@ class Notype:
             self.snapshot = capture(target, retain_control=settings.original_field)
         self.original_control = self.snapshot.control
         app, title = window_metadata(target)
-        self.snapshot = replace(self.snapshot, control=None, title=title, place=place(app, title))
+        self.snapshot = replace(self.snapshot, control=None, title=title, place=place(app, title, settings.app_groups))
         if self.snapshot.password:
             self.set_status("Protected field", "Dictation is disabled in password fields.")
             return
         try:
-            self.recorder = self.microphone.start(settings.microphone, settings.max_audio_mb * 1_000_000)
-        except (sd.PortAudioError, ValueError):
+            self.recorder = self.armed or self.microphone.start(settings.microphone, settings.max_minutes)
+            self.armed = None
+        except (sd.PortAudioError, ValueError, OSError):
             self.writer_target = None
             self.original_control = None
             self.set_status("Microphone unavailable", "Check the selected microphone and Windows microphone access.")
             return
         self.mode = mode
-        self.local_test_active = local_test
         context_task = None
         if not self.writer_target and (settings.context or settings.vision_context or settings.edit_mode or settings.original_field):
             context_task = ContextTask(self.snapshot, settings, cleanup_key)
@@ -1060,7 +1373,7 @@ class Notype:
             def transcribe_ahead(audio, previous):
                 if context_task is not None and context_task.resolve().password:
                     raise ProviderError("The original field is protected.")
-                return speech_to_text(audio, settings, speech_key, previous)
+                return speech_to_text(audio, settings, speech_key, previous, backup_key)
             self.ahead = AheadTranscriber(self.recorder, transcribe_ahead)
         for url in {settings.transcription_url, settings.cleanup_url}:
             threading.Thread(target=CONNECTIONS.warm, args=(url,), daemon=True).start()
@@ -1068,14 +1381,13 @@ class Notype:
             self.audio_mute.begin()
         elif settings.alert_sounds:
             alert(settings.alert_volume)
-        self.session = (settings, speech_key, cleanup_key, self.snapshot,
-                        settings.hold_cleanup if mode == "hold" else settings.toggle_cleanup, bool(self.writer_target),
-                        context_task, self.ahead, ask)
+        self.session = Dictation(self.recorder, settings, keys, self.snapshot,
+                                 settings.hold_cleanup if mode == "hold" else settings.toggle_cleanup, context_task, self.ahead,
+                                 ask, local_test, self.writer_target, self.original_control)
         self.snapshot = Snapshot()
         self.set_status("Recording", "Speak naturally. Click Stop recording when finished." if local_test else
                         "Say what you need, then press the Ask Notype shortcut again." if ask else
                         "Release the hold shortcut or press toggle to finish.", "recording")
-        self.overlay.show(target, settings)
 
     def hold(self, target, manual=False):
         if self.processing:
@@ -1125,7 +1437,7 @@ class Notype:
         if self.toggle_binding and self.toggle_binding.key and self.toggle_binding.pressed():
             self.toggle(None)
         elif not self.hold_binding or not self.hold_binding.pressed():
-            if self.session[0].double_tap:
+            if self.session.settings.double_tap:
                 self.release_timer = self.root.after(300, self.finish)
             else:
                 self.finish()
@@ -1133,64 +1445,64 @@ class Notype:
     def finish(self):
         if self.recorder is None:
             return
-        for timer in (self.timer, self.release_timer):
-            if timer is not None:
-                self.root.after_cancel(timer)
-        self.timer = self.release_timer = None
-        recorder, self.recorder = self.recorder, None
-        self.microphone.detach(recorder)
-        self.mode = None
-        self.audio_mute.end()
-        if self.session[0].alert_sounds:
-            alert(self.session[0].alert_volume, ending=True)
-        self.processing = True
-        self.finished_at = time.perf_counter()
-        self.set_status("Transcribing", "Processing your recording…", "processing")
+        dictation = self.stop_recording()
+        if dictation.settings.alert_sounds:
+            alert(dictation.settings.alert_volume, ending=True)
         self.overlay.process()
-        threading.Thread(target=self.process, args=(recorder, *self.session), daemon=True).start()
-        self.session = None
+        self.begin_processing(dictation)
 
-    def process(self, recorder, settings, speech_key, cleanup_key, snapshot, preference, typewriter, context_task, ahead,
-                ask=False):
-        audio, began = None, snapshot
+    def process(self, dictation, attempt):
+        recorder, settings, snapshot = dictation.recorder, dictation.settings, dictation.snapshot
+        speech_key, cleanup_key, backup_key = dictation.keys
+        preference, typewriter, ahead = dictation.preference, bool(dictation.writer_target), dictation.ahead
+        audio = None
         try:
             audio = recorder.stop()
-            if context_task is not None:
-                snapshot = replace(context_task.resolve(), title=began.title, place=began.place)
+            if dictation.context_task is not None:
+                snapshot = replace(dictation.context_task.resolve(), title=snapshot.title, place=snapshot.place)
+                dictation.snapshot, dictation.context_task = snapshot, None
             if snapshot.password:
                 raise ProviderError("Dictation was cancelled because the original field is protected.")
             if settings.edit_mode and settings.edit_style == "Manual" and not snapshot.selected:
                 raise ProviderError("No editable selection could be confirmed for manual Edit Mode.")
-            if recorder.overflow:
-                raise ProviderError("Microphone input overflowed. Please record again.")
             if len(audio) <= 44:
-                raise ProviderError("No audio was captured.")
+                raise ProviderError("The microphone stopped responding. Check that it is connected." if recorder.stalled else
+                                    "No audio was captured.")
             if not typewriter:
                 snapshot = replace(snapshot, terminal=any(
                     window_metadata(target)[0].lower() in TERMINALS for target in (snapshot.target, focused_target())))
-            realtime_text = recorder.realtime.final() if recorder.realtime else ahead.finish()
-            if ask:
-                raw, action = process_request(audio, settings, speech_key, cleanup_key, snapshot, realtime_text)
-                self.messages.put(("run", Run.create(settings, snapshot, preference, raw=raw, text=action.text if action else "",
-                                                      status="Asked Notype", audio=audio)))
-                self.messages.put(("action", (action, snapshot)))
+            # A second attempt sends the whole recording again.
+            realtime_text = recorder.realtime.final() if recorder.realtime else ahead and ahead.finish()
+            if attempt != self.active:
+                return  # Cancelled: send nothing more.
+            if dictation.ask:
+                raw, action = process_request(audio, settings, speech_key, cleanup_key, snapshot, realtime_text, backup_key)
+                self.messages.put(("run", (attempt, Run.create(settings, snapshot, preference, raw=raw, text=action.text if action else "",
+                                                               status="Asked Notype", audio=audio))))
+                self.messages.put(("action", (attempt, action, snapshot)))
                 self.remember(settings, raw, "", audio, recorder)
                 return
             result = process_audio(audio, settings, speech_key, cleanup_key, snapshot, preference,
-                                   running_apps() if settings.voice_routing else (), realtime_text, typewriter)
+                                   running_apps() if settings.voice_routing else (), realtime_text, typewriter, backup_key)
             if recorder.realtime and not realtime_text:
                 result = replace(result, warning="Realtime unavailable; used file transcription. " + result.warning)
-        except (ProviderError, sd.PortAudioError, ValueError) as error:
+            if problem := recorder.problem():
+                result = replace(result, warning=f"{'. '.join(problem)}. {result.warning}")
+        except Exception as error:  # Anything unexpected must still hand the recording back.
             if recorder.realtime:
                 recorder.realtime.cancel()
+                recorder.realtime = None
             message = str(error) if isinstance(error, ProviderError) else "Could not finish recording."
-            self.messages.put(("run", Run.create(settings, snapshot, preference, raw=getattr(error, "raw", ""),
-                                                  status=message, audio=audio)))
-            self.messages.put(("error", message))
+            self.messages.put(("run", (attempt, Run.create(settings, snapshot, preference, raw=getattr(error, "raw", ""),
+                                                           status=message, audio=audio))))
+            kept = dictation if audio and len(audio) > 44 and not snapshot.password else None
+            self.messages.put(("error", (attempt, message, kept)))
             return
-        self.messages.put(("run", Run.create(settings, snapshot, preference, raw=result.raw, text=result.text,
-                                              status=result.warning or "Completed", audio=audio)))
-        self.messages.put(("result", result))
+        if attempt != self.active:
+            return
+        self.messages.put(("run", (attempt, Run.create(settings, snapshot, preference, raw=result.raw, text=result.text,
+                                                       status=result.warning or "Completed", audio=audio))))
+        self.messages.put(("result", (attempt, result)))
         self.remember(settings, result.raw, "" if result.edit else result.text, audio, recorder)
 
     def remember(self, settings, raw, text, audio, recorder):
@@ -1201,6 +1513,28 @@ class Notype:
             except OSError:
                 pass
             self.messages.put(("profile", None))
+
+    def failed(self, message, dictation):
+        self.processing = False
+        if self.setup_testing is not None:
+            self.setup_testing.set(message)
+        self.local_test_active = False
+        self.writer_target = self.original_control = None
+        if dictation is None:
+            self.overlay.finish(False, "Didn't work")
+            self.set_status("Dictation failed", message)
+            return
+        self.keep(dictation, "Didn't work, but your words are safe", "tries again")
+        self.set_status("Dictation failed", f"{message} Your recording is kept for 10 minutes. Paste Again retries it.")
+
+    def recovered(self):
+        """Paste Again now belongs to the newest text. An older recording can still be retried from the tray."""
+        self.retry_next = False
+        self.current.delivered = True
+        if problem := self.current.recorder.problem():
+            self.overlay.notice(*problem, self.current.snapshot.target, self.settings)
+        if self.waiting is self.current:
+            self.waiting = None
 
     def act(self, action, snapshot):
         """Show what a spoken request led to. Nothing reaches another app without the user's approval."""
@@ -1224,7 +1558,7 @@ class Notype:
                 self.run_status.set("Nothing found. Only this session is searched while saved history is off (Advanced).")
             return
         self.close_preview()
-        self.last_text = action.text
+        self.last_text, self.last_spoken = action.text, ""
         shortcut = "" if self.settings.paste.casefold() == "disabled" else self.settings.paste
 
         def insert(text):
@@ -1232,7 +1566,7 @@ class Notype:
             self.writer_target = writer_target
             if snapshot.target:
                 activate_window(snapshot.target[0])
-            self.root.after(120, self.insert, Result(text, text, Snapshot(snapshot.target)))
+            self.root.after(120, self.insert, Result(text, text, Snapshot(snapshot.target)), 25, self.active)
         self.preview = Preview(self.root, action.text, shortcut, self.beside_overlay, insert)
         self.set_status("Draft ready", "Check it, then insert it. Nothing has been sent.")
 
@@ -1252,10 +1586,20 @@ class Notype:
         self.preview = None
         return text
 
-    def insert(self, result, attempts=25):
+    def insert(self, result, attempts=25, attempt=None):
+        attempt = attempt or self.active
+        if attempt is None or attempt != self.active:
+            return  # Cancelled while waiting for the shortcut keys to be released.
         if not modifiers_released() and attempts:
-            self.root.after(40, self.insert, result, attempts - 1)
+            self.root.after(40, self.insert, result, attempts - 1, attempt)
             return
+        try:
+            self.place_text(result)
+        except Exception:
+            self.processing = False  # The text is still available through Paste Again.
+            raise
+
+    def place_text(self, result):
         text, warning = result.text, result.warning
         moved = False
         snapshot, edit, original_field = result.snapshot, result.edit, result.original_field
@@ -1305,8 +1649,11 @@ class Notype:
                 sent = self.clipboard.paste(text, target, self.settings.preserve_clipboard, self.settings.clipboard_history)
             else:
                 sent = False
-        else:
-            sent = type_text(text, target)
+        else:  # Typing takes several milliseconds a letter.
+            program = window_metadata(target)[0].lower()
+            pastes = program not in TERMINALS or program in PASTING_TERMINALS and len(text) < TERMINAL_PASTE
+            sent = (self.settings.insertion_method == "Automatic" and bool(target) and pastes
+                    and self.clipboard.paste(text, target) or type_text(text, target))
         if sent and result.submit and target:
             if not press_enter(target):
                 warning += "Enter was not sent because the active field could not be confirmed. "
@@ -1314,31 +1661,144 @@ class Notype:
             warning += "Enter was not sent because the original window could not be activated. "
         if previous:
             self.root.after(200, restore_window, previous, target)
+        self.inserted = None
+        other = snapshot.selected if edit else result.spoken
+        where = target or snapshot.target
+        if sent and other and other != text and where and not result.submit and not result.pieces:
+            self.inserted = Inserted(where, text, other, ("The original text", "The edited text") if edit else Inserted.names)
+            if result.rewrite:
+                self.show_changes(result.rewrite)
         elapsed = f" in {time.perf_counter() - self.finished_at:.1f} s" if self.finished_at else ""
+        if sent and self.finished_at and os.environ.get("NOTYPE_BENCH_TIMES"):  # For bench.py: seconds only, never words.
+            try:
+                with open(os.environ["NOTYPE_BENCH_TIMES"], "a", encoding="ascii") as file:
+                    file.write(f"{time.perf_counter() - self.finished_at:.3f}\n")
+            except OSError:
+                pass
         self.finished_at = None
         if sent and self.settings.learn_corrections and target and not edit and not result.route:
             self.watch_corrections(target, text)
+        if sent:
+            self.overlay.finish()  # The tick belongs to the moment the text appears.
         self.set_status("Dictation ready", warning + (f"Text sent to the active field{elapsed}." if sent else
                         "You moved to another window, so nothing was typed there. Use Paste Again to insert it." if moved else
                         "Insertion could not be confirmed. Use Paste Again or copy the transcript."))
-        if sent:
-            self.overlay.finish()
-        else:
+        if not sent:
             self.overlay.hide()
-            self.overlay.notice("You switched windows" if moved else "Not inserted", "Copy it from Notype" if
-                                self.settings.paste.casefold() == "disabled" else f"{self.settings.paste} inserts it here",
-                                focused_target(), self.settings)
+            self.overlay.notice("You switched windows" if moved else "Not inserted",
+                                self.paste_hint("inserts it here", "Copy it from Notype"), focused_target(), self.settings)
         self.processing = False
 
     def paste_again(self):
-        if not self.last_text or self.processing or self.recorder is not None:
+        if self.processing or self.recorder is not None:
+            return
+        if self.waiting and self.retry_next and not (self.preview and self.preview.window):
+            self.retry_waiting()
+            return
+        if not self.last_text:
             return
         self.last_text = self.close_preview() or self.last_text
         self.processing = True
         self.writer_target = None
         if self.writer_focused():
             self.writer_target = self.writer_state()
-        self.insert(Result(self.last_text, self.last_text, Snapshot()))
+        self.insert(Result(self.last_text, self.last_text, Snapshot(), spoken=self.last_spoken))
+
+    def rewrite(self, index, target):
+        """Apply a saved rewrite to the selected text, through the same path and checks as Edit Mode."""
+        if self.processing or self.recorder is not None or index >= len(self.settings.rewrites):
+            return
+        item = self.settings.rewrites[index]
+        settings = replace(self.settings, edit_mode=True, edit_style="Automatic", original_field=False, context=False,
+                           vision_context=False, language="", roman_script=False)
+        self.writer_target = self.original_control = None
+        snapshot = capture(target, edit=True)
+        app, _title = window_metadata(target)
+        if not snapshot.selected or snapshot.password or app.lower() in TERMINALS:
+            self.overlay.notice(item["name"], "Select some text first", target, settings)
+            return
+        _, key, _ = self.provider_keys(settings)
+        self.processing, attempt = True, self.attempts + 1
+        self.rewriting = True
+        self.finished_at = time.perf_counter()
+        self.set_status("Rewriting", item["name"], "processing")
+        self.overlay.show(target, settings)
+        self.overlay.process()
+
+        def work():
+            try:
+                result = process_text(item["instruction"], settings, key, snapshot, "Global")
+                self.messages.put(("rewritten", (attempt, replace(result, rewrite=item["name"]), "")))
+            except Exception as error:
+                message = str(error) if isinstance(error, ProviderError) else "The rewrite failed."
+                self.messages.put(("rewritten", (attempt, None, message)))
+        threading.Thread(target=work, name="Rewrite (process)", daemon=True).start()
+
+    def rewritten(self, result, message):
+        changed = result and result.text and result.text != result.snapshot.selected
+        if changed:
+            self.last_text, self.last_spoken = result.text, ""
+            self.insert(result)
+            return
+        self.processing = False
+        self.overlay.hide()
+        self.set_status("Ready to dictate", message or "The text needed no change.")
+        self.overlay.notice("Your text is unchanged", "Nothing to improve" if result and result.text else "The rewrite didn't work",
+                            None, self.settings)
+
+    def show_changes(self, name):
+        last = self.inserted
+
+        def undo():
+            if self.inserted is not last:
+                return
+            activate_window(last.target[0])
+            self.root.after(120, self.undo_cleanup)
+        self.close_changes()
+        self.changes = Changes(self.root, name, last.other, last.shown, self.beside_overlay, undo)
+
+    def close_changes(self):
+        if self.changes:
+            self.changes.close()
+        self.changes = None
+
+    def undo_cleanup(self, attempts=25):
+        """Swap the text just inserted with the original, or back again. Text that cannot be verified is never touched."""
+        if self.processing or self.recorder is not None:
+            return
+        if not modifiers_released() and attempts:
+            self.root.after(40, self.undo_cleanup, attempts - 1)
+            return
+        self.close_changes()
+        last = self.inserted
+        if last is None:
+            self.overlay.notice("Nothing to undo", "There is no edited text here", focused_target(), self.settings)
+            return
+        if self.watcher:
+            self.watcher.stop()  # A swap is not a correction to learn from.
+        name = last.names[0]
+        if self.swap(last.target, last.shown, last.other):
+            self.inserted = Inserted(last.target, last.other, last.shown, last.names[::-1])
+            self.set_status("Ready to dictate", f"{name} is back in place." if name.startswith("The") else f"{name} are back in place.")
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(last.other)
+        self.set_status("Ready to dictate", "The inserted text could not be found unchanged, so nothing was replaced.")
+        self.overlay.notice(name, "Copied. Press Ctrl+V to paste", focused_target(), self.settings)
+
+    def swap(self, target, shown, other):
+        # Terminals and code editors show text to Windows that a selection there does not control.
+        if focused_target() != target or window_metadata(target)[0].lower() in (*TERMINALS, *EDITORS):
+            return False
+        if native_field(target):
+            field = select_native(target, shown)
+            return bool(field and replace_native(target, field, other))
+        if not select_text(target, shown):
+            return False
+        if "\n" not in other:
+            return type_text(other, target)
+        return self.settings.insertion_method != "Unicode typing" and self.clipboard.paste(
+            other, target, self.settings.preserve_clipboard, self.settings.clipboard_history)
 
     def watch_corrections(self, target, text):
         """Learn spellings the user fixes in the text Notype just inserted."""
@@ -1359,8 +1819,6 @@ class Notype:
         vocabulary = dictionary.learn(self.settings.vocabulary, learned, mistaken)
         if vocabulary == self.settings.vocabulary:
             return
-        # Keep words typed on the page but not saved yet.
-        shown = dictionary.learn(self.vocabulary.get("1.0", "end-1c"), learned, mistaken)
         settings = replace(self.settings, vocabulary=vocabulary)
         try:
             settings.save()
@@ -1368,8 +1826,7 @@ class Notype:
             self.detail.set("Could not save the learned spelling.")
             return
         self.settings = settings
-        self.vocabulary.delete("1.0", "end")
-        self.vocabulary.insert("1.0", shown)
+        self.words.show(dictionary.entries(vocabulary))
         new = {meant: heard for heard, meant, _ in found if meant in learned and meant not in known}
         if not new:
             return
@@ -1404,22 +1861,35 @@ class Notype:
             self.set_status("Ready to dictate", "No speech detected.")
             self.processing = False
             return
-        self.last_text = text
-        self.history.insert(0, text)
+        self.last_text, self.last_spoken = text, "" if result.pieces else result.spoken
+        app = "" if local_test else app_name(window_metadata(result.snapshot.target)[0])
+        self.history.insert(0, (text, ", ".join(filter(None, (app, datetime.now().strftime("%H:%M"))))))
         self.history = self.history[:20]
-        self.history_list.delete(0, "end")
-        for transcript in self.history:
-            self.history_list.insert("end", transcript.replace("\n", " ")[:90])
-        self.transcript.delete("1.0", "end")
-        self.transcript.insert("1.0", text)
         if local_test:
             self.overlay.finish()
             self.processing = False
             self.set_status("Test completed", result.warning or "Your transcript is ready to copy. Try the global shortcut in another app.")
-            return
-        self.insert(result)
+        else:
+            self.insert(result)
+        self.history_list.fill(self.history)  # Drawing the window can wait until the text is where it belongs.
+        self.transcript.delete("1.0", "end")
+        self.transcript.insert("1.0", text)
 
     def poll(self):
+        closed = False
+        try:
+            closed = self.pump()
+        except Exception:
+            if self.current is None or self.current.delivered:
+                self.processing = False
+            raise
+        finally:  # Whatever happened, Esc goes back to other apps and the timer goes on.
+            if not closed:
+                self.hotkey.escape(self.recorder is not None or self.processing)
+                self.root.after(15, self.poll)
+
+    def pump(self):
+        """Handle everything that has arrived. Returns True once the app has closed."""
         if self.instance and self.instance.show_requested():
             self.show()
         while True:
@@ -1437,42 +1907,50 @@ class Notype:
                 self.toggle(data, True)
             elif event == "paste":
                 self.paste_again()
+            elif event.startswith("rewrite_"):
+                self.rewrite(int(event[8:]), data)
+            elif event == "undo":
+                self.undo_cleanup()
             elif event == "ask":
                 self.ask(data)
+            elif event == "retry":
+                self.retry_waiting()
+            elif event == "cancel":
+                self.cancel()
+            elif event in ("run", "action", "result", "error", "retry_result", "rewritten") and data[0] != self.active:
+                continue  # Cancelled, so it must not be inserted.
+            elif event == "rewritten":
+                self.rewritten(*data[1:])
             elif event == "action":
-                self.act(*data)
+                self.recovered()
+                self.act(*data[1:])
             elif event == "shortcut_interference":
                 self.cancel_modifier_hold()
             elif event == "hotkey_error":
                 self.set_status("Shortcut unavailable", f"The {data} shortcut is in use. Change it in General settings.")
             elif event == "error":
-                self.overlay.finish(False, "Didn't work")
-                self.local_test_active = False
-                if self.setup_testing is not None:
-                    self.setup_testing.set(data)
-                self.set_status("Dictation failed", data)
-                self.processing = False
-                self.writer_target = None
-                self.original_control = None
+                self.failed(*data[1:])
             elif event == "corrections":
                 self.learn(*data)
             elif event == "profile":
                 if self.tabs.current == self.voice_page:
                     self.refresh_profile()
             elif event == "result":
-                self.result(data)
+                self.recovered()
+                self.result(data[1])
             elif event == "run":
                 try:
-                    self.runlog.put(data)
+                    self.runlog.put(data[1])
                     self.refresh_runs()
                 except (OSError, sqlite3.Error):
                     self.detail.set("Run history could not be saved locally.")
             elif event == "retry_result":
+                data = data[1]
                 try:
                     if any(run.id == data.id for run in self.runlog.items):
                         self.runlog.put(data)
                         self.refresh_runs()
-                        self.last_text = data.text
+                        self.last_text, self.last_spoken, self.retry_next = data.text, "", False
                         self.transcript.delete("1.0", "end")
                         self.transcript.insert("1.0", data.text)
                         self.set_status("Retry complete", "Result is available through Paste Again.")
@@ -1503,7 +1981,7 @@ class Notype:
                     try:
                         install_download(path, release)
                         self.close()
-                        return
+                        return True
                     except (OSError, ValueError):
                         messagebox.showerror("Notype", "The update could not be installed safely.")
             elif event == "show":
@@ -1517,20 +1995,27 @@ class Notype:
                     self.root.clipboard_append(self.last_text)
             elif event == "quit":
                 self.close()
-                return
+                return True
+        if self.waiting and not self.processing and time.monotonic() - self.waiting.kept_at > KEEP_SECONDS:
+            self.waiting = None
         self.check_hold()
-        if self.recorder is not None and self.recorder.limited:
+        if self.recorder is not None and self.recorder.unresponsive():
+            self.recorder.stalled = True
+            self.finish()
+        elif self.recorder is not None and self.recorder.limited:
             self.finish()
         self.update_playback()
-        self.overlay.tick(self.recorder)
+        if self.recorder is not None:
+            self.overlay.say(self.recording_note(self.recorder))
+        self.overlay.capture = self.recorder or self.armed
         if self.wave.winfo_viewable():
             self.wave.draw(self.state, self.recorder.level if self.recorder is not None else 0)
-        self.root.after(15 if self.overlay.visible or self.overlay.notices or self.state != "ready" else 40, self.poll)
 
     def close(self):
         self.stop_playback()
         self.save_about()
         self.close_preview()
+        self.close_changes()
         if self.watcher:
             self.watcher.stop()
         self.typewriter.close()
@@ -1542,8 +2027,10 @@ class Notype:
         self.audio_mute.end()
         if self.instance:
             self.instance.close()
+        self.microphone.closed.set()
         try:
-            self.microphone.close()
+            with self.microphone.gate:
+                self.microphone.close()
         except sd.PortAudioError:
             pass
         self.root.destroy()

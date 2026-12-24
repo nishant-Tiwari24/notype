@@ -13,13 +13,14 @@ import letters
 import settings
 from branding import app_icon, register_fonts
 from letters import resource_path
+from lists import Changes
 from onboarding import Onboarding, STEPS
+from overlay import RecordingOverlay
 import theme
 
 
 def desktop_smoke(app_class):
     import pycaw.pycaw
-    import pythoncom
     import sounddevice
     import text_unidecode
     import uiautomation
@@ -47,10 +48,11 @@ def desktop_smoke(app_class):
         with (patch.object(settings, "FILE", directory / "settings.json"),
               patch.object(history, "DIRECTORY", directory),
               patch.object(letters, "DIRECTORY", directory),
+              patch.object(sys.modules[app_class.__module__].Microphone, "keep_ready"),
               patch.object(settings.Settings, "load", return_value=settings.Settings(
-                  hold="Ctrl+Alt+F24", toggle="Ctrl+Alt+F23", paste="Ctrl+Alt+F22",
+                  hold="Ctrl+Alt+F24", toggle="Ctrl+Alt+F23", paste="Ctrl+Alt+F22", languages="en, hi",
                   alert_sounds=False, auto_update_checks=False)),
-              patch.object(sys.modules[app_class.__module__], "load_keys", return_value=["", ""])):
+              patch.object(sys.modules[app_class.__module__], "load_keys", return_value=["", "", ""])):
             theme.enable_dpi()
             window = tk.Tk()
             window.withdraw()
@@ -61,7 +63,6 @@ def desktop_smoke(app_class):
             app.typewriter.flush()
             assert app.typewriter.current.text == "Synthetic desktop test"
             assert app.typewriter.store.path.exists()
-            assert app.clipboard.ole_ready
             pieces = letters.parse_composition('{"pieces":[{"type":"title","text":"Synthetic heading"},'
                                                '{"type":"table","columns":["Name"],"rows":[["Example"]]}]}')
             app.typewriter.insert_composition(pieces, "end-1c", "end-1c")
@@ -72,14 +73,28 @@ def desktop_smoke(app_class):
                 app.tabs.select(page)
                 window.update_idletasks()
             assert not app.typewriter.parent.winfo_viewable()
-            app.overlay.show(None, app.settings)
-            for change in (app.overlay.process, app.overlay.finish, app.overlay.hide):
-                app.overlay.tick()
+            overlay = RecordingOverlay(None)
+            overlay.show(None, app.settings)
+            for change in (overlay.process, overlay.finish, overlay.hide):
+                overlay.tick()
                 change()
-                app.overlay.tick()
+                overlay.tick()
             with patch.object(theme, "motion_enabled", return_value=False):
-                app.overlay.tick()
-            assert not app.overlay.visible
+                overlay.tick()
+            assert not overlay.visible
+            overlay.close()
+            assert app.overlay.thread.is_alive() and app.overlay.handle
+            dialog, accept = app.words.open(None)
+            window.update_idletasks()
+            dialog.destroy()
+            app.words.preview([("renlo", "Wrenlow")], 0)()
+            app.snippets.preview([("sign off", "Best,\nWren")], 1)()
+            assert (app.settings.vocabulary, app.settings.macros) == ("renlo => Wrenlow", "sign off => Best,\\nWren")
+            app.rewrites.open(0)[0].destroy()
+            assert app.options["languages"].get() == "en, hi"
+            app.changes = Changes(window, "Tighten", "the big file", "the file", app.beside_overlay, lambda: None)
+            window.update_idletasks()
+            app.close_changes()
             wizard = Onboarding(app)
             for step in range(1, len(STEPS)):
                 wizard.step = step

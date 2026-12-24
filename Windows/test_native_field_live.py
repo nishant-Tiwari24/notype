@@ -5,8 +5,9 @@ from ctypes import wintypes as wt
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
-from windows_input import native_field, replace_native
+from windows_input import native_field, replace_native, select_native
 
 CHILD = r'''
 import ctypes as ct
@@ -83,6 +84,44 @@ class NativeFieldIntegrationTests(unittest.TestCase):
                     all_field, _ = native_field((handle, handle))
                     self.assertTrue(replace_native((handle, handle), all_field, "cleared"))
                     self.assertEqual(native_field((handle, handle))[1], "cleared")
+                finally:
+                    self.stop_control(child)
+
+    def test_inserted_text_is_selected_through_ui_automation(self):
+        import context
+        import uiautomation as uia
+        child, handle = self.spawn_control("RICHEDIT50W", "Hi 😀\r\nSee you Tuesday. See you", 0, 0)
+        target = handle, handle
+        try:
+            with uia.UIAutomationInitializerInThread():
+                control = uia.ControlFromHandle(handle)
+                with patch.object(context, "focused_target", return_value=target), \
+                        patch.object(uia, "GetFocusedControl", return_value=control):
+                    self.assertTrue(context.select_text(target, "See you Tuesday."))
+                    self.assertTrue(replace_native(target, native_field(target)[0], "um see you tuesday"))
+                    self.assertEqual(native_field(target)[1], "Hi 😀\r\num see you tuesday See you")
+                    self.assertTrue(context.select_text(target, "um see you tuesday"))
+                    self.assertFalse(context.select_text(target, "See you Monday."))
+                    self.assertFalse(context.select_text(target, "um see you tues"))
+                    self.assertTrue(context.select_text(target, "Hi 😀\num see you tuesday"))
+                with patch.object(context, "focused_target", return_value=(9, 9)):
+                    self.assertFalse(context.select_text(target, "um see you tuesday"))
+        finally:
+            self.stop_control(child)
+
+    def test_inserted_text_is_swapped_only_while_it_is_still_there(self):
+        for class_name in ("Edit", "RICHEDIT50W"):
+            with self.subTest(class_name=class_name):
+                child, handle = self.spawn_control(class_name, "Hi 😀\r\nSee you Tuesday.", 0, 0)
+                target = handle, handle
+                try:
+                    self.assertTrue(replace_native(target, select_native(target, "See you Tuesday."), "um see you\ntuesday"))
+                    self.assertEqual(native_field(target)[1], "Hi 😀\r\num see you\ntuesday" if class_name == "Edit"
+                                     else "Hi 😀\r\num see you\r\ntuesday")
+                    self.assertTrue(replace_native(target, select_native(target, "um see you\ntuesday"), "See you Tuesday."))
+                    self.assertEqual(native_field(target)[1], "Hi 😀\r\nSee you Tuesday.")
+                    self.assertIsNone(select_native(target, "See you Monday."))
+                    self.assertIsNone(select_native(target, "See you Tues"))  # Typed on to the end of the word.
                 finally:
                     self.stop_control(child)
 

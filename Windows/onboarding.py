@@ -14,7 +14,7 @@ import sounddevice as sd
 from flow import Flow
 from provider import ProviderError, models
 import theme
-from theme import CREAM, GREEN, INK, PANEL, SANS, SERIF, SOFT, TYPE, mix, px
+from theme import INK, NIGHT, NIGHT_LINE, NIGHT_SOFT, NIGHT_TEXT, PAGE, SANS, TYPE, px
 from windows_input import Hotkey, get_shortcuts
 
 STEPS = ("Welcome", "API key", "Microphone", "Text insertion", "Window context", "Hold to talk",
@@ -28,28 +28,28 @@ class Checklist(tk.Canvas):
     def __init__(self, parent):
         self.row = px(33)
         width = px(212)
-        super().__init__(parent, width=width, background=PANEL, highlightthickness=0, height=self.row * len(STEPS) + px(80))
-        self.create_text(px(20), px(34), text="Notype", font=(SERIF, 20, "bold"), fill=GREEN, anchor="w")
+        super().__init__(parent, width=width, background=NIGHT, highlightthickness=0, height=self.row * len(STEPS) + px(80))
+        self.create_window(px(18), px(32), window=theme.Mark(self, NIGHT, NIGHT_TEXT), anchor="w")
         self.top = px(64)
-        size = (width - px(20), self.row - px(2), px(10))
-        self.pill_photo = ImageTk.PhotoImage(theme.flatten(theme.rounded(*size, mix(PANEL, INK, .09)), PANEL), master=parent)
+        size = (width - px(20), self.row - px(2), px(15))
+        self.pill_photo = ImageTk.PhotoImage(theme.flatten(theme.rounded(*size, NIGHT_LINE), NIGHT), master=parent)
         self.pill = self.create_image(px(10), self.top, image=self.pill_photo, anchor="nw")
         dot = px(18)
         self.dots = [ImageTk.PhotoImage(theme.flatten(theme.rounded(dot, dot, dot // 2, fill, edge, px(1.5)), ground), master=parent)
-                     for fill, edge, ground in ((PANEL, "#b9b09e", PANEL), (CREAM, GREEN, mix(PANEL, INK, .09)), (GREEN, GREEN, PANEL))]
+                     for fill, edge, ground in ((NIGHT, "#7d7668", NIGHT), (NIGHT_LINE, PAGE, NIGHT_LINE), (PAGE, PAGE, NIGHT))]
         self.rows = []
         for index, name in enumerate(STEPS):
             y = self.top + index * self.row + self.row // 2
             self.rows.append((self.create_image(px(30), y, image=self.dots[0]),
-                              self.create_text(px(30), y, text="\ue73e", font=(theme.ICONS, 7), fill=PANEL, state="hidden"),
-                              self.create_text(px(48), y, text=name, font=(SANS, 10), fill=SOFT, anchor="w")))
+                              self.create_text(px(30), y, text="\ue73e", font=(theme.ICONS, 7), fill=INK, state="hidden"),
+                              self.create_text(px(48), y, text=name, font=(SANS, 10), fill=NIGHT_SOFT, anchor="w")))
         self.cancel = None
 
     def move(self, step):
         for index, (dot, tick, name) in enumerate(self.rows):
             self.itemconfigure(dot, image=self.dots[2 if index < step else 1 if index == step else 0])
             self.itemconfigure(tick, state="normal" if index < step else "hidden")
-            self.itemconfigure(name, fill=INK if index <= step else SOFT)
+            self.itemconfigure(name, fill=NIGHT_TEXT if index <= step else NIGHT_SOFT)
         if self.cancel:
             self.cancel()
         start, end = self.coords(self.pill)[1], self.top + step * self.row
@@ -60,7 +60,7 @@ class WelcomeTypewriter(tk.Canvas):
     """The carriage slides in and types a word, as in the Mac setup."""
 
     def __init__(self, parent, desk, word="Welcome"):
-        super().__init__(parent, height=px(150), background=CREAM, highlightthickness=0)
+        super().__init__(parent, height=px(150), background=PAGE, highlightthickness=0)
         self.desk, self.word, self.typed = desk, word, 0
         self.font = Font(self, family=TYPE, size=40)
         self.capsule_photo = ImageTk.PhotoImage(desk.capsule_image(), master=self)
@@ -69,7 +69,7 @@ class WelcomeTypewriter(tk.Canvas):
 
     def begin(self, event):
         self.unbind("<Configure>")
-        self.rail_photo = ImageTk.PhotoImage(self.desk.rail_image(event.width, CREAM), master=self)
+        self.rail_photo = ImageTk.PhotoImage(self.desk.rail_image(event.width, PAGE), master=self)
         self.left = (event.width - self.font.measure(self.word)) // 2
         self.coords(self.letters, self.left, px(48))
         rail = self.create_image(-event.width, px(80), image=self.rail_photo, anchor="nw")
@@ -103,7 +103,7 @@ class Onboarding:
         self.window = tk.Toplevel(app.root)
         self.window.title("Welcome to Notype")
         theme.size_window(self.window, (880, 620), (800, 600))
-        self.window.configure(background=CREAM)
+        self.window.configure(background=PAGE)
         self.window.protocol("WM_DELETE_WINDOW", self.finish)
         self.window.transient(app.root)
         app.hotkey.close()
@@ -127,7 +127,10 @@ class Onboarding:
         self.poll_timer = self.window.after(100, self.poll)
 
     def label(self, text, title=False):
-        theme.wrapped(self.content, text, "Title." if title else "").pack(fill="x", pady=px(0, 12))
+        if title:
+            theme.headline(self.content, text, 50).pack(anchor="w", pady=px(0, 10))
+        else:
+            theme.wrapped(self.content, text).pack(fill="x", pady=px(0, 12))
 
     def card(self):
         return theme.Card(self.content)
@@ -156,7 +159,7 @@ class Onboarding:
             self.label(name, title=True)
         if name == "Welcome":
             WelcomeTypewriter(self.content, self.app.typewriter).pack(fill="x", pady=px(20, 26))
-            self.label("Stop typing. Start talking.", title=True)
+            self.label("Stop typing. *Start talking.*", title=True)
             self.label("Speak naturally, and Notype puts polished text into the application you are using. There is no Notype server or subscription.")
             self.label("Let's configure your microphone, AI providers and dictation shortcuts.")
         elif name == "API key":
@@ -174,11 +177,7 @@ class Onboarding:
             self.validation.pack(fill="x", pady=px(10))
         elif name == "Microphone":
             self.label("Windows controls microphone access. Allow desktop applications to use your microphone in Settings.")
-            devices = ["Default"]
-            try:
-                devices.extend(f"{index}: {device['name']}" for index, device in enumerate(sd.query_devices()) if device["max_input_channels"] > 0)
-            except sd.PortAudioError:
-                pass
+            devices = ["Default", *self.app.microphone_names()]
             card = self.card()
             card.row("Input device").add(theme.combobox(card, self.app.options["microphone"], devices, state="readonly", width=30))
             row = card.row("Windows access")
@@ -216,7 +215,7 @@ class Onboarding:
         elif name == "Vocabulary":
             self.label("Add names, abbreviations, and project-specific words that Notype should recognize, one per line.")
             self.vocabulary = theme.text(self.content, 8)
-            self.vocabulary.insert("1.0", self.app.vocabulary.get("1.0", "end-1c"))
+            self.vocabulary.insert("1.0", self.app.settings.vocabulary)
             self.vocabulary.master.pack(fill="both", expand=True)
         elif name == "Launch at login":
             self.label("Keep Notype available in the Windows notification area when you sign in.")
@@ -247,8 +246,11 @@ class Onboarding:
             messagebox.showinfo("Notype", "Wait for the local microphone test to finish.", parent=self.window)
             return False
         if STEPS[self.step] == "Vocabulary":
-            self.app.vocabulary.delete("1.0", "end")
-            self.app.vocabulary.insert("1.0", self.vocabulary.get("1.0", "end-1c"))
+            try:
+                self.app.save_words(self.vocabulary.get("1.0", "end-1c"))
+            except ValueError as error:
+                messagebox.showerror("Notype", str(error), parent=self.window)
+                return False
         if STEPS[self.step] == "Test dictation":
             if self.app.recorder or self.app.processing:
                 messagebox.showinfo("Notype", "Finish your test recording before continuing.", parent=self.window)

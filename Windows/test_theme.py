@@ -55,11 +55,60 @@ class OverlayTests(unittest.TestCase):
         self.assertNotEqual(self.overlay.handle, overlay.user32.GetForegroundWindow())
         self.assertIsNotNone(foreground)
 
+    def test_caption_comes_and_goes_while_recording(self):
+        self.overlay.show(None, Settings())
+        self.overlay.tick()
+        height = self.overlay.height
+        self.overlay.say("We can't hear you")
+        self.overlay.tick()
+        self.assertGreater(self.overlay.height, height)
+        self.overlay.say("")
+        self.assertEqual((self.overlay.phase, self.overlay.tall), ("recording", self.overlay.base))
+        self.overlay.say("Using Synthetic Mic")
+        self.overlay.process()
+        self.overlay.tick()
+        self.assertEqual((self.overlay.caption, self.overlay.tall), ("", self.overlay.base))
+
     def test_new_recording_replaces_a_leaving_overlay(self):
         self.overlay.show(None, Settings())
         self.overlay.hide()
         self.overlay.show(None, Settings())
         self.assertEqual(self.overlay.phase, "recording")
+
+    def test_the_capsule_becomes_the_tick_without_a_jump(self):
+        now = time.monotonic()
+        with patch.object(overlay.time, "monotonic", side_effect=lambda: now), patch.object(theme, "motion_enabled", return_value=True):
+            self.overlay.show(None, Settings())
+            self.overlay.process()
+            for _ in range(80):
+                now += 1 / 60
+                self.overlay.tick()
+            places = [self.overlay.slide.value]
+            self.assertGreater(abs(places[0]), 2)
+            self.overlay.finish()
+            for _ in range(36):
+                now += 1 / 60
+                self.overlay.tick()
+                places.append(self.overlay.slide.value)
+            self.assertLess(max(abs(b - a) for a, b in zip(places, places[1:])), 2.5)
+            self.assertEqual((round(places[-1]), round(self.overlay.melt.value)), (0, 1))
+            for _ in range(90):
+                now += 1 / 60
+                self.overlay.tick()
+            self.assertFalse(self.overlay.visible)
+
+    def test_the_live_overlay_moves_while_the_app_is_busy(self):
+        frames, tick = [], overlay.RecordingOverlay.tick
+        with patch.object(overlay.RecordingOverlay, "tick", lambda self, capture: frames.append(1) or tick(self, capture)):
+            live = overlay.LiveOverlay()
+            self.addCleanup(live.close)
+            live.show(None, Settings())
+            live.process()
+            time.sleep(.5)  # The interface thread is stuck.
+            self.assertGreater(len(frames), 10)
+            self.assertTrue(live.visible)
+            live.close()
+        self.assertFalse(live.thread.is_alive())
 
     def test_hidden_overlay_ignores_outcomes(self):
         self.overlay.show(None, Settings(show_overlay=False))
@@ -98,6 +147,68 @@ class WidgetTests(unittest.TestCase):
             pages.select(second)
         focus.assert_called_once()
         self.assertEqual((first.winfo_manager(), second.winfo_manager()), ("", "place"))
+
+    def test_grouped_pages_share_one_place_but_arrows_reach_each(self):
+        pages = theme.Pages(self.root)
+        first, second, third = (ttk.Frame(pages) for _ in range(3))
+        pages.add(first, "First")
+        pages.add(second, "Second", "Synthetic group")
+        pages.add(third, "Third", "Synthetic group")
+        row, inner = theme.Navigation(self.root, pages), theme.Navigation(self.root, pages, "Synthetic group")
+        self.assertEqual((list(row.entries), list(inner.entries)), (["First", "Synthetic group"], ["Second", "Third"]))
+        pages.select(first)
+        for page, place in ((second, 1), (third, 1), (first, 0)):
+            row.step(1)
+            self.assertEqual((pages.current, row.current), (page, place))
+        inner.click(SimpleNamespace(x=inner.places[1][0]))
+        self.assertIs(pages.current, third)
+
+    def test_the_large_keys_fit_beside_the_words_for_any_shortcut(self):
+        self.root.deiconify()
+        hero = theme.Hero(self.root, tk.StringVar(value="Synthetic status"), tk.StringVar(value="Synthetic detail"))
+        hero.pack(fill="x")
+        self.root.geometry("{}x{}".format(*theme.px(900, 400)))
+        for hold, toggle in (("Ctrl+Win", "Ctrl+Win+Space"), ("Ctrl+Shift+Alt+Page Down", "Disabled"), ("Disabled", "F9"), ("Disabled", "Disabled")):
+            hero.show(hold, toggle, "Disabled")
+            self.root.update()
+            hero.arrange()
+            self.assertGreaterEqual(hero.corner[0], theme.px(38) + hero.photos["ready"].width(), hold)
+            for state in ("recording", "processing", "ready"):
+                hero.draw(state, .4)
+                self.assertEqual(hero.itemcget(hero.words, "image"), str(hero.photos[state]))
+        self.assertEqual((hero.verb, hero.hint), ("Tap", ""))
+
+    def test_earlier_words_open_on_a_click_and_copy_from_their_button(self):
+        opened, copied = [], []
+        self.root.deiconify()
+        said = theme.Said(self.root, opened.append, copied.append)
+        said.pack(fill="both", expand=True)
+        self.root.geometry("{}x{}".format(*theme.px(600, 300)))
+        said.fill([(f"Synthetic {number}", "10:00") for number in range(3)])
+        self.root.update()
+        self.assertEqual(said.others(), [1, 2])  # The newest is shown above the list.
+        said.click(SimpleNamespace(x=5, y=said.row + 5))
+        self.assertEqual((opened, said.others()), ([2], [0, 1]))
+        said.click(SimpleNamespace(x=said.winfo_width() - theme.px(30), y=5))
+        self.assertEqual((opened, copied), ([2], ["Synthetic 0"]))
+        said.step(0)
+        said.step(1)
+        said.take(said.chosen)
+        self.assertEqual(copied[-1], "Synthetic 1")
+        said.fill(())
+        said.click(SimpleNamespace(x=5, y=5))
+        self.assertEqual(opened, [2])
+
+    def test_an_empty_list_or_text_explains_itself_until_it_is_filled(self):
+        self.root.deiconify()
+        for widget, first in ((theme.text(self.root, 2, empty="Synthetic note"), "1.0"), (theme.listbox(self.root, 2, "Synthetic note"), 0)):
+            widget.master.pack()
+            note = next(child for child in widget.master.winfo_children() if child.winfo_class() == "Label")
+            for change, shown in ((lambda: None, True), (lambda: widget.insert(first, "Synthetic"), False),
+                                  (lambda: widget.delete(first, "end"), True), (lambda: widget.insert(first, "Again"), False)):
+                change()
+                self.root.update()
+                self.assertEqual(bool(note.winfo_manager()), shown, widget.winfo_class())
 
     def test_switch_and_row_click_change_the_setting(self):
         card, variable = theme.Card(self.root), tk.BooleanVar(value=False)

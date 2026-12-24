@@ -37,6 +37,26 @@ class TranscriptTests(unittest.TestCase):
         self.assertTrue(executed_instruction("Write me a short note, I'm sure it's fine.",
                                              "Sure! Here is a short note about everything being fine."))
 
+    def test_high_strength_allows_shortening_but_not_answers(self):
+        for raw, cleaned in (
+            ("so I was thinking maybe we could like write up a message to the whole team about how the launch has been "
+             "moved to friday because the printer broke", "Launch moved to Friday because the printer broke. Let's tell the team."),
+            ("I just wanted to ask you whether or not you could possibly send me the report", "Could you send me the report?"),
+            ("can you send me the file when you get a chance", "Please send me the file."),
+            ("we're gonna need to like figure out how to get it done sooner", "We'll need to get it done sooner."),
+        ):
+            self.assertFalse(executed_instruction(raw, cleaned, level="High"), raw)
+        for raw, cleaned in (
+            ("what is the capital of synthetica", "The capital of Synthetica is Zyntrix."),
+            ("what's two plus two", "4"),
+            ("is it safe to deploy on friday?", "Yes, deploy on Friday."),
+            ("write a poem about the moon", "Silver light drifts over sleeping hills tonight."),
+            ("write an email to Alex about the report", "Hello Alex, please find attached our quarterly numbers and findings."),
+            ("fix the login bug", "Sure, here is the fixed login code."),
+        ):
+            for level in ("Medium", "High"):
+                self.assertTrue(executed_instruction(raw, cleaned, level=level), raw)
+
     def test_empty_and_verbatim_semantics(self):
         self.assertEqual(sanitize_cleanup('"EMPTY"'), "")
         self.assertEqual(sanitize_cleanup('"EMPTY"', exact_translation=True), "EMPTY")

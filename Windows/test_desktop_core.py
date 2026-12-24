@@ -41,7 +41,7 @@ class DesktopCoreTests(unittest.TestCase):
         hotkey = Hotkey(messages, {"hold": Shortcut.parse("Ctrl+Shift+F21")})
         try:
             self.assertTrue(hotkey.ready.wait(timeout=3))
-            if not hotkey.thread.is_alive():
+            if not messages.empty():
                 self.skipTest("The test shortcut could not be registered")
             self.assertTrue(user32.PostThreadMessageW(hotkey.thread_id, 0x0312, 1, 0))
             self.assertEqual(messages.get(timeout=3), ("hold", (10, 11)))

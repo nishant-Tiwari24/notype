@@ -70,6 +70,25 @@ class InputTests(unittest.TestCase):
         self.assertFalse(type_text("synthetic", (1, 2)))
         send.assert_not_called()
 
+    def test_each_kind_of_window_gets_its_own_paste_keys(self):
+        for program, expected in (("notepad", [0x11, 0x56, 0x56, 0x11]), ("WindowsTerminal", [0x10, 0x2D, 0x2D, 0x10]),
+                                  ("mintty", [0x10, 0x2D, 0x2D, 0x10])):
+            with self.subTest(program=program), patch("windows_input.focused_target", return_value=(1, 2)), \
+                    patch("windows_input.modifiers_released", return_value=True), \
+                    patch("windows_input.window_metadata", return_value=(program, "")), \
+                    patch("windows_input.user32.SendInput", return_value=4) as send:
+                self.assertTrue(windows_input.paste_keys((1, 2)))
+                keys = [event.data.keyboard for event in send.call_args.args[1]]
+                self.assertEqual([key.vk for key in keys], expected)
+                self.assertEqual([key.flags & 2 for key in keys], [0, 0, 2, 2])
+
+    def test_a_console_window_is_a_terminal_whatever_runs_in_it(self):
+        def kind(_handle, buffer, _length):
+            buffer.value = "ConsoleWindowClass"
+            return 1
+        with patch("windows_input.user32.GetClassNameW", side_effect=kind):
+            self.assertEqual(windows_input.window_metadata((0, 0))[0], "conhost")
+
     @patch("windows_input.modifiers_released", return_value=True)
     @patch("windows_input.focused_target", return_value=(1, 2))
     @patch("windows_input.user32.SendInput", return_value=1)

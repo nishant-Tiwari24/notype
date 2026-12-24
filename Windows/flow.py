@@ -16,7 +16,7 @@ from overlay import BitmapHeader, BitmapInfo, Blend, gdi32, user32
 import theme
 
 LEAVE, ARRIVE, SETTLE = .11, .28, .25  # Seconds to fade out, to flow in, and at most to wait for a page that keeps changing.
-GROUND = tuple(bytes.fromhex(theme.CREAM[1:]))[::-1] + (255,)
+GROUND = tuple(bytes.fromhex(theme.PAGE[1:]))[::-1] + (255,)
 dwmapi = ct.WinDLL("dwmapi")
 gdi32.BitBlt.argtypes = [wt.HDC] + [ct.c_int] * 4 + [wt.HDC, ct.c_int, ct.c_int, wt.DWORD]
 user32.GetDCEx.argtypes = [wt.HWND, wt.HANDLE, wt.DWORD]
@@ -25,7 +25,7 @@ user32.ShowWindow.argtypes = [wt.HWND, ct.c_int]
 
 
 class Layer:
-    """One click-through window showing a picture, with a paper-colored margin to slide through."""
+    """One click-through window showing a picture, with a page-colored margin to slide through."""
 
     def __init__(self, owner):
         # Layered, never activating, absent from the taskbar, and transparent to the mouse.
