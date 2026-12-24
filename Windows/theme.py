@@ -792,9 +792,9 @@ class Hero(tk.Canvas):
     def arrange(self):
         self.pending = None
         width, height = self.winfo_width(), self.winfo_height()
-        if width < px(200):
-            return
         room = height - px(52)
+        if width < px(200) or room < px(20):  # Too small to draw; a later <Configure> tries again.
+            return
         size = round(min(room / 2.02, width * .12))
         words = {"ready": f"{self.verb} it.\n*Say it.*", **WORDS}
         self.photos = {state: ImageTk.PhotoImage(lettering(text, size, accent=GREEN), master=self) for state, text in words.items()}

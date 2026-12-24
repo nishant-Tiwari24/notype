@@ -1,6 +1,7 @@
 """Synthetic audio and a loopback provider exercise the actual HTTP pipeline."""
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import gc
 import json
 import threading
 import time
@@ -77,6 +78,7 @@ class TransportTests(unittest.TestCase):
 
 class BackupSpeechTests(unittest.TestCase):
     def setUp(self):
+        gc.collect()  # Tk objects of earlier tests must not be freed on a server thread.
         self.main, self.backup = (self.serve() for _ in range(2))
         COOLDOWNS.clear()
         self.addCleanup(COOLDOWNS.clear)

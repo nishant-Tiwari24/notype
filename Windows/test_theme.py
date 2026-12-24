@@ -135,6 +135,17 @@ class WidgetTests(unittest.TestCase):
         self.assertLessEqual(self.root.minsize()[0], self.root.winfo_screenwidth())
         self.assertLessEqual(self.root.minsize()[1], self.root.winfo_screenheight())
 
+    def test_home_page_waits_until_it_is_tall_enough_to_draw(self):
+        hero = theme.Hero(self.root, tk.StringVar(self.root), tk.StringVar(self.root))
+        hero.shortcut = ["Ctrl", "Win"]
+        for height in (1, 52, 60):
+            with patch.object(hero, "winfo_width", return_value=900), patch.object(hero, "winfo_height", return_value=height):
+                hero.arrange()
+            self.assertFalse(hasattr(hero, "photos"))
+        with patch.object(hero, "winfo_width", return_value=900), patch.object(hero, "winfo_height", return_value=300):
+            hero.arrange()
+        self.assertTrue(hero.photos)
+
     def test_hidden_page_gives_up_focus(self):
         pages = theme.Pages(self.root)
         first, second = ttk.Frame(pages), ttk.Frame(pages)
