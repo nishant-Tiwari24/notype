@@ -1,0 +1,7 @@
+/target
+
+# Offline speech model artifacts (large binaries, never commit)
+ggml-*.bin
+whisper-bin.zip
+local-asr/
+whisper-cli*

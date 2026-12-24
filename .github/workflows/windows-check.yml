@@ -1,0 +1,78 @@
+name: Windows check
+
+# Builds the Windows port on a real windows-latest runner. This workflow has
+# no signing, notarization or release credentials and never publishes a
+# release; it uploads the built .exe as a short-lived workflow artifact.
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "windows-notype/**"
+      - "docs/windows-notype/**"
+      - ".github/workflows/windows-check.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "windows-notype/**"
+      - "docs/windows-notype/**"
+      - ".github/workflows/windows-check.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify (core tests + Windows release build)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: windows-notype
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install stable Rust
+        run: |
+          Invoke-WebRequest https://win.rustup.rs -UseBasicParsing -OutFile rustup-init.exe
+          .\rustup-init.exe -y --default-toolchain stable --profile minimal
+          $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run core tests (no desktop feature)
+        run: cargo test --no-default-features
+
+      - name: Lint core (no desktop feature)
+        run: cargo clippy --no-default-features --all-targets -- -D warnings
+
+      - name: Build release executable
+        run: cargo build --release
+
+      - name: Package executable
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target\release\notype-windows.exe dist\
+          Copy-Item README.md dist\
+          Compress-Archive -Path dist\notype-windows.exe, dist\README.md -DestinationPath dist\notype-windows-x64.zip -Force
+
+      - name: Upload executable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: notype-windows-x64-${{ github.sha }}
+          path: windows-notype/dist/notype-windows-x64.zip
+          if-no-files-found: error
