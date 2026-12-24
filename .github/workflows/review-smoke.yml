@@ -1,0 +1,118 @@
+name: Review smoke test (Windows + Linux)
+
+# Runs on review branches only. Tests contributor PRs on real Windows and
+# Ubuntu machines before their builds go on notype.io. No secrets are used.
+
+on:
+  push:
+    branches:
+      - "review/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows - tests, build, launch, live Groq check
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: python -m pip install -r Windows/requirements.txt "pyinstaller>=6,<7"
+
+      - name: Unit tests
+        run: python -m unittest discover -s Windows -p 'test_*.py' -v
+
+      - name: Build the .exe and run its frozen self-test
+        run: ./Windows/build.ps1 -SelfTest
+
+      - name: Launch the real .exe and check it stays running
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path Windows/dist/Notype-Windows.exe
+          $p = Start-Process -FilePath $exe -PassThru
+          Start-Sleep -Seconds 25
+          if ($p.HasExited) { throw "Notype exited early with code $($p.ExitCode)" }
+          Write-Host "Notype is still running after 25 s (pid $($p.Id))."
+          Stop-Process -Id $p.Id -Force
+
+      - name: "Live Groq check (no key, expect 401, never 403)"
+        working-directory: Windows
+        run: |
+          python -c "
+          import urllib.request, urllib.error, provider
+          ua = getattr(provider, 'USER_AGENT', None)
+          print('Notype User-Agent:', ua)
+          def status(headers):
+              try:
+                  urllib.request.urlopen(urllib.request.Request('https://api.groq.com/openai/v1/models', headers=headers), timeout=20)
+                  return 200
+              except urllib.error.HTTPError as e:
+                  return e.code
+          before = status({})
+          after = status({'User-Agent': ua, 'Accept': 'application/json'})
+          print('python default agent ->', before, '| Notype agent ->', after)
+          assert after == 401, f'expected 401 from Groq without a key, got {after}'
+          "
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Notype-Windows
+          path: Windows/dist/Notype-Windows.exe
+          if-no-files-found: error
+
+  linux:
+    name: Linux - build .deb, install on clean Ubuntu, launch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libgtk-4-dev libasound2-dev libdbus-1-dev dpkg-dev xz-utils xvfb dbus-x11
+          rustup toolchain install stable --profile minimal && rustup default stable
+
+      - name: Core tests
+        working-directory: linux
+        run: cargo test --locked --no-default-features
+
+      - name: Build the .deb
+        working-directory: linux
+        run: |
+          cargo build --locked --release
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          python3 packaging/deb.py
+
+      - name: Install the .deb the way a user would
+        run: |
+          sudo apt-get install -y ./linux/dist/notype-linux_*_amd64.deb
+          which notype-linux
+          dpkg -L notype-linux | grep -E 'bin/|applications/'
+
+      - name: Launch it on a virtual screen and check it stays running
+        run: |
+          set +e
+          xvfb-run -a dbus-run-session -- timeout 25 notype-linux > run.log 2>&1
+          code=$?
+          cat run.log
+          if [ "$code" != "124" ]; then echo "notype-linux exited early with code $code"; exit 1; fi
+          echo "notype-linux stayed running for 25 s."
+
+      - name: Remove it cleanly
+        run: sudo apt-get remove -y notype-linux
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: notype-linux-deb
+          path: linux/dist/*.deb
+          if-no-files-found: error
