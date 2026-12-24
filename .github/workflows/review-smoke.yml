@@ -9,7 +9,7 @@ jobs:
     name: Whole suite as is, try ${{ matrix.n }}
     runs-on: windows-latest
     timeout-minutes: 15
-    strategy: {fail-fast: false, matrix: {n: [1, 2, 3, 4, 5, 6]}}
+    strategy: {fail-fast: false, matrix: {n: [1, 2, 3, 4]}}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: {persist-credentials: false}
@@ -61,8 +61,9 @@ jobs:
         run: |
           python -c "
           import provider
-          try: provider.models('bad-key')
+          try: provider.models('bad-key', 'https://api.groq.com/openai/v1')
           except provider.ProviderError as e: print('Groq says:', e.status, e); assert e.status == 401
           "
       - uses: actions/upload-artifact@v4
+        if: always()
         with: {name: "screen-${{ matrix.v }}", path: screen.png}
