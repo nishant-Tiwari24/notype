@@ -254,7 +254,7 @@ Return only two sentences, no labels, no markdown, no extra commentary.
         model: String
     ) async -> Result<(activity: String, prompt: String), ContextInferenceFailure> {
         do {
-            var request = URLRequest(url: URL(string: "\(baseURL)/chat/completions")!)
+            var request = URLRequest(url: LLMAPITransport.chatCompletionsURL(baseURL: baseURL)!)
             request.httpMethod = "POST"
             request.timeoutInterval = contextRequestTimeoutSeconds
             request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
