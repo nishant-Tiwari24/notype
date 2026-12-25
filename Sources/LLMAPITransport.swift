@@ -1,6 +1,19 @@
 import Foundation
 
 enum LLMAPITransport {
+    /// Builds `<base>/chat/completions` from a saved provider base URL.
+    /// Base URLs are stored as typed, so `http://localhost:8000/v1/` would
+    /// otherwise become `/v1//chat/completions`, which strict servers 404.
+    /// Model validation already normalizes trailing slashes, so the setup
+    /// check would pass while every chat request failed.
+    static func chatCompletionsURL(baseURL: String) -> URL? {
+        var base = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        while base.hasSuffix("/") {
+            base.removeLast()
+        }
+        return URL(string: "\(base)/chat/completions")
+    }
+
     private static func makeEphemeralSession(timeout: TimeInterval) -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData

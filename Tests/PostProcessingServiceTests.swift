@@ -14,6 +14,7 @@ enum PostProcessingServiceTests {
         testEmptySentinelForSubstantiveSpeechFallsBack()
         testEmptySentinelFromBothModelsKeepsRawTranscript()
         testEmptySentinelForShortSpeechIsTrusted()
+        testTrailingSlashBaseURLBuildsSingleSlashEndpoint()
     }
 
     private static let directive = "The dictation is primarily in Russian"
@@ -256,6 +257,65 @@ enum PostProcessingServiceTests {
 
         func next() -> String {
             summaries.isEmpty ? "" : summaries.removeFirst()
+        }
+    }
+
+    private static func testTrailingSlashBaseURLBuildsSingleSlashEndpoint() {
+        let expected = "https://example.invalid/v1/chat/completions"
+        for baseURL in ["https://example.invalid/v1", "https://example.invalid/v1/", " https://example.invalid/v1// "] {
+            TestSupport.expectEqual(
+                LLMAPITransport.chatCompletionsURL(baseURL: baseURL)?.absoluteString,
+                expected
+            )
+
+            let urls = URLRecorder()
+            let service = PostProcessingService(
+                apiKey: "synthetic-key",
+                baseURL: baseURL,
+                preferredModel: "synthetic-primary",
+                preferredFallbackModel: "synthetic-fallback",
+                transport: { request in
+                    urls.record(request.url?.absoluteString ?? "")
+                    let body = try JSONSerialization.data(withJSONObject: [
+                        "choices": [["message": ["content": "Synthetic cleaned text."]]]
+                    ])
+                    let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (body, response)
+                }
+            )
+            _ = runService {
+                try await service.postProcess(
+                    transcript: "synthetic transcript",
+                    context: makeContext(),
+                    customVocabulary: ""
+                )
+            }
+            _ = runService {
+                try await service.commandTransform(
+                    selectedText: "Synthetic selected text.",
+                    voiceCommand: "Shorten this.",
+                    context: makeContext(),
+                    customVocabulary: ""
+                )
+            }
+            TestSupport.expectEqual(urls.captured, [expected, expected])
+        }
+    }
+
+    private final class URLRecorder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var urls: [String] = []
+
+        func record(_ url: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            urls.append(url)
+        }
+
+        var captured: [String] {
+            lock.lock()
+            defer { lock.unlock() }
+            return urls
         }
     }
 

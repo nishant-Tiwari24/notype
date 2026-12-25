@@ -103,7 +103,7 @@ Include only the pieces that apply, in the order they were spoken. If there is n
         let spoken = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !spoken.isEmpty else { return ComposedLetter(pieces: []) }
         let fallback = ComposedLetter(pieces: [.text(spoken)])
-        guard !apiKey.isEmpty, let url = URL(string: "\(baseURL)/chat/completions") else { return fallback }
+        guard !apiKey.isEmpty, let url = LLMAPITransport.chatCompletionsURL(baseURL: baseURL) else { return fallback }
 
         let model = preferredModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? defaultModel : preferredModel
