@@ -22,25 +22,25 @@ def websocket_url(base):
 
 
 class Resampler:
-    def __init__(self, rate):
-        self.rate = rate
+    def __init__(self, rate, output=OUTPUT_RATE):
+        self.rate, self.output = rate, output
         self.pending = array("h")
         self.position = 0
 
     def convert(self, pcm):
-        if self.rate == OUTPUT_RATE:
+        if self.rate == self.output:
             return pcm
         self.pending.frombytes(pcm)
         result = array("h")
-        while self.position // OUTPUT_RATE + 1 < len(self.pending):
-            index, fraction = divmod(self.position, OUTPUT_RATE)
+        while self.position // self.output + 1 < len(self.pending):
+            index, fraction = divmod(self.position, self.output)
             a, b = self.pending[index:index + 2]
-            result.append(int((a * (OUTPUT_RATE - fraction) + b * fraction) / OUTPUT_RATE))
+            result.append(int((a * (self.output - fraction) + b * fraction) / self.output))
             self.position += self.rate
-        consumed = min(self.position // OUTPUT_RATE, len(self.pending) - 1)
+        consumed = min(self.position // self.output, len(self.pending) - 1)
         if consumed > 0:
             del self.pending[:consumed]
-            self.position -= consumed * OUTPUT_RATE
+            self.position -= consumed * self.output
         return result.tobytes()
 
 

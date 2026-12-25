@@ -23,7 +23,7 @@ class PromptLab:
         self.window.title("Prompt test")
         self.window.geometry("{}x{}".format(*px(680, 620)))
         self.window.transient(app.root)
-        self.window.configure(background=theme.CREAM)
+        self.window.configure(background=theme.PAGE)
         frame = ttk.Frame(self.window, padding=px(24, 18))
         frame.pack(fill="both", expand=True)
         ttk.Label(frame, text="Prompt test", style="Title.TLabel").pack(anchor="w")
@@ -66,7 +66,7 @@ class PromptLab:
         sample = self.sample.get("1.0", "end-1c")
         context = self.context.get("1.0", "end-1c")
         model = self.app.options["cleanup_model"].get()
-        vocabulary = "\n".join(terms(self.app.vocabulary.get("1.0", "end-1c")))
+        vocabulary = "\n".join(terms(self.app.settings.vocabulary))
         prompt = self.app.prompt.get("1.0", "end-1c")
         self.run(lambda: cleanup(sample, key, base, model, vocabulary=vocabulary, context=context, custom_prompt=prompt,
                                  smart_format=self.app.options["smart_format"].get()))

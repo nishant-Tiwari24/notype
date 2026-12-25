@@ -26,7 +26,7 @@ class ShortcutCapture:
         self.window = tk.Toplevel(parent)
         self.window.title("Record shortcut")
         self.window.transient(parent)
-        self.window.configure(background=theme.CREAM)
+        self.window.configure(background=theme.PAGE)
         self.window.protocol("WM_DELETE_WINDOW", self.close)
         self.window.grab_set()
         self.window.resizable(False, False)
@@ -35,7 +35,7 @@ class ShortcutCapture:
         ttk.Label(frame, text="Record shortcut", style="Heading.TLabel").pack(anchor="w")
         ttk.Label(frame, text="Press keys, or a middle or side mouse button. Esc cancels.\nA mouse button you choose stops doing its usual job in other apps.",
                   style="Hint.TLabel").pack(anchor="w", pady=px(2, 12))
-        caps = theme.Keycaps(theme.panel(frame), self.candidate.get())
+        caps = theme.Keycaps(frame, self.candidate.get())
         caps.pack(padx=px(70), pady=px(24))
         self.candidate.trace_add("write", lambda *_: caps.show(self.candidate.get()))
         choice = ttk.Frame(frame)

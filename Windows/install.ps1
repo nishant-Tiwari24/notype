@@ -8,7 +8,13 @@ $source = (Resolve-Path -LiteralPath $Executable).Path
 $installDirectory = Join-Path $env:LOCALAPPDATA "Programs\Notype"
 New-Item -ItemType Directory -Force -Path $installDirectory | Out-Null
 $target = Join-Path $installDirectory "Notype.exe"
-if ($source -ne $target) { Copy-Item -LiteralPath $source -Destination $target -Force }
+if ($source -ne $target) {
+    # Windows can hold on to the old file for some seconds after Notype was closed.
+    for ($try = 1; ; $try++) {
+        try { Copy-Item -LiteralPath $source -Destination $target -Force; break }
+        catch [System.IO.IOException] { if ($try -ge 15) { throw }; Start-Sleep 1 }
+    }
+}
 
 $shell = New-Object -ComObject WScript.Shell
 function New-NotypeShortcut([string]$Folder) {

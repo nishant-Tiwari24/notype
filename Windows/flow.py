@@ -1,31 +1,35 @@
-"""Page transitions that stay smooth while Tk is still drawing the next page.
+"""Page changes that answer at once, although Tk needs a moment to draw the next page.
 
-Click-through windows cover the content with a picture of it. Windows' compositor fades and moves that picture out and
-the finished new page in, paced by a background thread, so neither slow drawing nor the animation ever holds up
-dictation. Pictures stay in memory and are dropped when the transition ends.
+Click-through windows cover the content with a picture of it. A page seen before arrives immediately as the picture kept
+from last time, and the real page gets ready below it. Windows' compositor does the fading, paced by a background thread,
+so slow drawing never holds it up. Kept pictures stay in memory only.
 """
 
 import ctypes as ct
 from ctypes import wintypes as wt
 import threading
 import time
+import zlib
 
 from PIL import Image
 
 from overlay import BitmapHeader, BitmapInfo, Blend, gdi32, user32
 import theme
 
-LEAVE, ARRIVE, SETTLE = .11, .28, .25  # Seconds to fade out, to flow in, and at most to wait for a page that keeps changing.
-GROUND = tuple(bytes.fromhex(theme.CREAM[1:]))[::-1] + (255,)
+ARRIVE = .14  # Seconds to flow in
+SETTLE, SETTLE_BELOW = .25, .8  # Seconds at most to wait for a page that keeps changing, in sight and below its picture
+GROUND = tuple(bytes.fromhex(theme.PAGE[1:]))[::-1] + (255,)
 dwmapi = ct.WinDLL("dwmapi")
 gdi32.BitBlt.argtypes = [wt.HDC] + [ct.c_int] * 4 + [wt.HDC, ct.c_int, ct.c_int, wt.DWORD]
 user32.GetDCEx.argtypes = [wt.HWND, wt.HANDLE, wt.DWORD]
 user32.GetDCEx.restype = wt.HDC
 user32.ShowWindow.argtypes = [wt.HWND, ct.c_int]
+user32.FillRect.argtypes = [wt.HDC, ct.POINTER(wt.RECT), wt.HANDLE]
+gdi32.CreateSolidBrush.restype = wt.HANDLE
 
 
 class Layer:
-    """One click-through window showing a picture, with a paper-colored margin to slide through."""
+    """One click-through window showing a picture, with a page-colored margin to slide through."""
 
     def __init__(self, owner):
         # Layered, never activating, absent from the taskbar, and transparent to the mouse.
@@ -46,10 +50,13 @@ class Layer:
             self.release()
             raise OSError("No drawing surface is available.")
         self.previous = gdi32.SelectObject(self.dc, self.bitmap)
-        self.write(Image.new("RGBX", self.full, GROUND))
+        brush = gdi32.CreateSolidBrush(GROUND[2] | GROUND[1] << 8 | GROUND[0] << 16)
+        user32.FillRect(self.dc, ct.byref(wt.RECT(0, 0, *self.full)), brush)
+        gdi32.DeleteObject(wt.HANDLE(brush))
+        gdi32.GdiFlush()
 
-    def write(self, image):
-        ct.memmove(self.bits, image.tobytes(), self.full[0] * self.full[1] * 4)
+    def write(self, pixels):
+        ct.memmove(self.bits.value + self.margin * self.size[0] * 4, pixels, self.size[0] * self.size[1] * 4)
 
     def pixels(self):
         gdi32.GdiFlush()
@@ -86,15 +93,16 @@ class Flow:
 
     def __init__(self, window):
         self.window = window
-        self.layers = []  # Paper, the page leaving, the page arriving.
+        self.layers = []  # The page leaving, and the page arriving above it.
         self.area = self.thread = None
         self.stopped, self.ready = threading.Event(), threading.Event()
-        self.state = (0, 1, 0, 0)  # Offset and opacity of the leaving page, then of the arriving one.
+        self.state = (0, 0)  # Offset and opacity of the arriving page.
         self.frames = 0
+        self.kept = {}  # The last picture of each named page: (size, packed pixels)
 
-    def run(self, area, change, direction=1):
-        """Apply change() to area, flowing up (1) or down (-1) into the result."""
-        size, travel = (area.winfo_width(), area.winfo_height()), theme.px(30)
+    def run(self, area, change, direction=1, leaving=None, arriving=None):
+        """Apply change() to area, flowing up (1) or down (-1) into the result. Pages with a name are remembered."""
+        size = area.winfo_width(), area.winfo_height()
         if not theme.motion_enabled() or not area.winfo_viewable() or min(size) < 2:
             self.finish()
             change()
@@ -104,57 +112,71 @@ class Flow:
             self.stop()
             if not self.layers:
                 owner = theme.user32.GetAncestor(self.window.winfo_id(), 2)
-                for _ in range(3):  # Each window owns the next, which fixes their order.
+                for _ in range(2):  # Each window owns the next, which fixes their order.
                     self.layers.append(Layer(owner))
                     owner = self.layers[-1].handle
             self.area, self.place = area, (area.winfo_rootx(), area.winfo_rooty())
-            paper, old, new = self.layers
-            for layer in (old, new, paper):
-                layer.resize(size, travel)
+            old, new = self.layers
+            for layer in (old, new):
+                layer.resize(size, theme.px(14))
             if midway:
                 old.write(midway)
             else:
                 old.capture(area)
-            for layer, opacity in ((old, 1), (new, 0), (paper, 1)):  # The old page first, so the paper never flashes.
+            self.old = old.pixels()
+            kept, picture = self.kept.get(arriving, (None, None))
+            known = kept == size
+            if known:
+                new.write(zlib.decompress(picture))
+            for layer, opacity in ((old, 1), (new, 0)):
                 layer.show(self.place, 0, opacity)
                 user32.ShowWindow(layer.handle, 8)  # SW_SHOWNA
         except OSError:
             self.finish()
             change()
             return
-        self.stopped, self.ready, self.state = threading.Event(), threading.Event(), (0, 1, 0, 0)
-        self.thread = threading.Thread(target=self.animate, args=(self.stopped, self.ready, travel * direction), daemon=True)
+        self.stopped, self.ready, self.state = threading.Event(), threading.Event(), (0, 0)
+        if known:
+            self.ready.set()
+        remember = (leaving, size, self.old) if leaving and not midway else None
+        self.thread = threading.Thread(target=self.animate, args=(self.stopped, self.ready, new.margin * direction, remember), daemon=True)
         self.thread.start()
         try:
             change()
             area.update_idletasks()
         finally:
-            self.window.after(1, self.window.after_idle, self.arrive, self.stopped, None, time.perf_counter())
+            self.window.after(1, self.window.after_idle, self.arrive, self.stopped, known, None, time.perf_counter())
 
     def picture(self):
         """The current mix of both pages, so an interrupted transition continues from what is on screen."""
-        state = self.state
-        frame = Image.new("RGBX", self.layers[0].full, GROUND)
-        for layer, offset, opacity in zip(self.layers[1:], state[::2], state[1::2]):
-            moved = Image.new("RGBX", layer.full, GROUND)
-            moved.paste(Image.frombytes("RGBX", layer.size, layer.pixels()), (0, layer.margin + round(offset)))
-            frame = Image.blend(frame, moved, opacity)
-        return frame
+        new, (offset, opacity) = self.layers[1], self.state
+        moved = Image.new("RGBX", new.size, GROUND)
+        moved.paste(Image.frombytes("RGBX", new.size, new.pixels()), (0, round(offset)))
+        return Image.blend(Image.frombytes("RGBX", new.size, self.old), moved, opacity).tobytes()
 
-    def arrive(self, stopped, before, start):
-        """Copy the new page once it has stopped changing, hand it to the animation, then watch for the end."""
+    def still(self):
+        return (self.area.winfo_viewable() and (self.area.winfo_rootx(), self.area.winfo_rooty()) == self.place
+                and (self.area.winfo_width(), self.area.winfo_height()) == self.layers[0].size)
+
+    def arrive(self, stopped, known, before, start):
+        """Wait until the real page has stopped changing, hand its picture to the animation, then wait for the end."""
         if stopped is not self.stopped or stopped.is_set():
             return
         try:
-            self.layers[2].capture(self.area)
-            pixels = self.layers[2].pixels()
+            still = self.still()
+            if still:
+                self.layers[0].capture(self.area)  # What this layer shows does not change before its next show.
+                pixels = self.layers[0].pixels()
         except (OSError, theme.tk.TclError):
+            still = False
+        if not still:
             self.finish()
             return
         painting = user32.GetQueueStatus(0x20) >> 16  # QS_PAINT: some widgets have not been drawn yet.
-        if (painting or pixels != before) and time.perf_counter() - start < SETTLE:
-            self.window.after(1, self.window.after_idle, self.arrive, stopped, pixels, start)
+        if (painting or pixels != before) and time.perf_counter() - start < (SETTLE_BELOW if known else SETTLE):
+            self.window.after(1 if painting else 12, self.window.after_idle, self.arrive, stopped, known, pixels, start)
             return
+        self.layers[1].write(pixels)
         self.ready.set()
         self.watch(stopped)
 
@@ -162,38 +184,31 @@ class Flow:
         if stopped is not self.stopped or stopped.is_set():
             return
         try:
-            still = (self.area.winfo_viewable() and (self.area.winfo_rootx(), self.area.winfo_rooty()) == self.place
-                     and (self.area.winfo_width(), self.area.winfo_height()) == self.layers[0].size)
-            if still:
-                self.layers[2].capture(self.area)  # Late or moving parts of the page stay live as it arrives.
-        except (OSError, theme.tk.TclError):
+            still = self.still()
+        except theme.tk.TclError:
             still = False
-        if still and self.thread.is_alive():
-            self.window.after(10, self.watch, stopped)
+        if still and self.state[1] < 1 and self.thread.is_alive():
+            self.window.after(8, self.watch, stopped)
         else:
             self.finish()
 
-    def animate(self, stopped, ready, travel):
-        start, arrived, self.frames = time.perf_counter(), None, 0
-        while not stopped.is_set():
-            now = time.perf_counter()
-            if arrived is None and ready.is_set():
-                arrived = max(now, start + LEAVE / 2)
-            leaving = theme.ease(min(1, (now - start) / LEAVE))
-            arriving = theme.ease(min(1, max(0, now - arrived) / ARRIVE)) if arrived else 0
-            # Keep half of the old page until the new one is drawn, so there is never an empty sheet.
-            state = (-.4 * travel * leaving, (1 - leaving / 2) * (1 - arriving), travel * (1 - arriving), arriving)
-            for layer, last, position in zip(self.layers[1:], (self.state[:2], self.state[2:]), (state[:2], state[2:])):
-                if position != last:  # Leave the graphics system to Tk while nothing moves.
-                    layer.show(self.place, *position)
-            self.state = state
-            self.frames += 1
-            if arriving == 1 or now - start > 3:
-                return
-            dwmapi.DwmFlush()  # Wait for the next screen refresh.
+    def animate(self, stopped, ready, travel, remember):
+        self.frames = 0
+        if ready.wait(3):
+            start = time.perf_counter()
+            while not stopped.is_set() and self.state[1] < 1:
+                progress = theme.ease(min(1, (time.perf_counter() - start) / ARRIVE))
+                self.layers[1].show(self.place, travel * (1 - progress), progress)
+                self.state = travel * (1 - progress), progress
+                self.frames += 1
+                dwmapi.DwmFlush()  # Wait for the next screen refresh.
+        if remember:
+            name, size, pixels = remember
+            self.kept[name] = size, zlib.compress(pixels, 1)
 
     def stop(self):
         self.stopped.set()
+        self.ready.set()
         if self.thread:
             self.thread.join()
             self.thread = None
@@ -203,3 +218,4 @@ class Flow:
         for layer in self.layers:
             user32.ShowWindow(layer.handle, 0)
             layer.release()
+        self.old = None

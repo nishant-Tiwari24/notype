@@ -46,7 +46,6 @@ class VoiceProfileTests(unittest.TestCase):
 
     def learn(self, settings, found, taught=()):
         window = Mock(settings=settings, corrected=app.Counter(), taught=set(taught))
-        window.vocabulary.get.return_value = settings.vocabulary
         with patch.object(Settings, "save"):
             app.Notype.learn(window, found, (1, 2))
         return window

@@ -4,10 +4,20 @@ import unittest
 import wave
 from unittest.mock import patch
 
+from prompts import FORMAT_PROMPT
 from provider import BASE_URL, ProviderError, cleanup, completion_text, request_json, transcribe, validate_url, wav_bytes
 
 
 class ProviderTests(unittest.TestCase):
+    def test_characters_that_only_look_normal_become_normal(self):
+        import provider
+        answer = {"choices": [{"message": {"content": "A user\u2011friendly page for 3\u202fMarch\u200b, \u0915\u094d\u200d\u0937"}}]}
+        self.assertEqual(provider.completion_text(answer), "A user-friendly page for 3 March, \u0915\u094d\u200d\u0937")
+
+    def test_a_short_announced_list_is_not_kept_as_sentences(self):
+        self.assertIn("Never split one or two sentences, except to write a list.", FORMAT_PROMPT)
+        self.assertIn("even when the speaker misnames the number of items", FORMAT_PROMPT)
+
     def test_wav_format(self):
         pcm = b"\x00\x00\x01\x00"
         with wave.open(io.BytesIO(wav_bytes(pcm, 16000)), "rb") as audio:

@@ -150,12 +150,12 @@ def day(iso):
 
 
 class Drawing(theme.Card):
-    """A card that draws its own contents, like the settings cards, instead of holding many widgets."""
+    """Rows that draw their own contents, like the settings rows, instead of holding many widgets."""
 
     def __init__(self, parent):
         super().__init__(parent)
         root = self._root()
-        self.big = Font(root, family=theme.SERIF, size=20, weight="bold")
+        self.big = Font(root, family=theme.SERIF, size=26)
         self.plain = Font(root, family=theme.SANS, size=10)
         self.small = Font(root, family=theme.SANS, size=9)
         self.content = None
@@ -170,7 +170,8 @@ class Drawing(theme.Card):
         if width < px(60) or self.content is None:
             return
         self.delete("surface")
-        self.surface(width, self.draw(width, px(18)))
+        self.create_line(0, 0, width, 0, fill=theme.LINE, tags="surface")
+        self.fit(self.draw(width, 0))
 
     def write(self, x, y, text, font, color=theme.INK, anchor="nw", room=None):
         if room and font.measure(text) > room:
@@ -188,11 +189,11 @@ class Figures(Drawing):
         for index, (caption, value, detail) in enumerate(self.content):
             x, room = side + index * column, column - px(14)
             if index:
-                self.create_line(x - px(10), px(18), x - px(10), px(84), fill=theme.LINE, tags="surface")
+                self.create_line(x - px(12), px(18), x - px(12), px(92), fill=theme.LINE, tags="surface")
             self.write(x, px(16), caption, self.small, theme.SOFT, room=room)
-            self.write(x, px(34), value, self.big, theme.GREEN, room=room)
-            self.write(x, px(70), detail, self.small, theme.SOFT, room=room)
-        return px(102)
+            self.write(x, px(32), value, self.big, theme.INK, room=room)
+            self.write(x, px(78), detail, self.small, theme.SOFT, room=room)
+        return px(108)
 
 
 class Bars(Drawing):
@@ -205,11 +206,11 @@ class Bars(Drawing):
             return px(48)
         track, most = width - 2 * side - label - number, self.content[0][1]
         for word, count in self.content:
-            middle, half = y + px(13), px(4)
+            middle, half = y + px(13), px(5)
             self.write(side, middle, word, self.plain, anchor="w", room=label - px(12))
             length = max(px(10), round(track * count / most))
             self.create_line(side + label + half, middle, side + label + length - half, middle, width=2 * half,
-                             fill=theme.GREEN, capstyle="round", tags="surface")
+                             fill=theme.INK, capstyle="round", tags="surface")
             self.write(width - side, middle, f"{count:,}", self.small, theme.SOFT, anchor="e")
             y += px(26)
         return y + px(12)
@@ -247,7 +248,7 @@ class Names(Drawing):
             length = self.plain.measure(name) + px(20)
             if x > side and x + length > width - side:
                 x, y = side, y + px(34)
-            self.create_line(x + px(12), y + px(13), x + length - px(12), y + px(13), width=px(25), fill=theme.PANEL,
+            self.create_line(x + px(12), y + px(13), x + length - px(12), y + px(13), width=px(25), fill=theme.TINT,
                              capstyle="round", tags="surface")
             self.write(x + length // 2, y + px(13), name, self.plain, anchor="center")
             x += length + px(8)

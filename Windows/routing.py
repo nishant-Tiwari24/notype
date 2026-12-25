@@ -21,12 +21,17 @@ TRAILING = re.compile(r"^(.+?)(?:\s*[,.;:]+\s*|(?<=[!?])\s+|\s+(?=(?:and\s+)?the
                       VERB + PRONOUN +
                       r"\s+" + PREPOSITION + r"\s+(?:the\s+)?" + TARGET + r"[\s.!?]*$", re.I)
 
-TERMINALS = ("windowsterminal", "cmd", "powershell", "pwsh", "conhost", "wt", "wezterm-gui", "alacritty", "warp")
+TERMINALS = ("windowsterminal", "cmd", "powershell", "pwsh", "conhost", "wt", "wezterm-gui", "alacritty", "warp", "mintty")
 BROWSERS = ("chrome", "msedge", "firefox", "brave", "opera")
-CHATS = ("discord", "slack", "whatsapp", "whatsapp.root", "telegram", "signal", "messenger", "ms-teams", "teams")
+WORK_CHATS = ("slack", "ms-teams", "teams")
+CHATS = ("discord", "whatsapp", "whatsapp.root", "telegram", "signal", "messenger")
 MAILS = ("outlook", "olk", "thunderbird", "hxoutlook")
 EDITORS = ("code", "cursor", "windsurf", "devenv", "sublime_text", "pycharm64", "idea64", "webstorm64", "rider64", "zed")
-CHAT_TITLES = re.compile(r"\b(whatsapp|discord|slack|telegram|messenger|microsoft teams)\b", re.I)
+AI_APPS = ("claude", "chatgpt", "copilot", "perplexity", "gemini", "grok", "deepseek", "lm studio", "ollama app", "msty", "jan")
+AI_SITES = ("chatgpt", "claude", "gemini", "google gemini", "copilot", "microsoft copilot", "perplexity", "deepseek", "grok",
+            "google ai studio", "le chat", "mistral ai", "poe", "notebooklm", "meta ai", "qwen chat", "kimi", "huggingchat")
+WORK_TITLES = re.compile(r"\b(slack|microsoft teams)\b", re.I)
+CHAT_TITLES = re.compile(r"\b(whatsapp|discord|telegram|messenger)\b", re.I)
 MAIL_TITLES = re.compile(r"\b(gmail|outlook|proton mail|yahoo mail)\b", re.I)
 ALIASES = {
     "terminal": TERMINALS, "command line": TERMINALS, "shell": TERMINALS,
@@ -40,12 +45,39 @@ ALIASES = {
 }
 
 
-def place(process, title):
-    """The kind of writing an app is for: chat, email, code, or nothing in particular."""
-    process = process.lower()
+PLACES = {"work": "Work chat", "personal": "Personal chat", "email": "Email", "code": "Code", "ai": "AI apps", "other": "Everything else"}
+BROWSER_NAME = re.compile(r"(?:google chrome|microsoft edge|mozilla firefox|firefox|brave|opera|profile \d+|personal|work)$", re.I)
+
+
+def ai_site(title):
+    """True when a browser tab is an AI app. The site's name must stand alone in the title, first or last.
+
+    shortcut: a tab whose title is only the conversation's name is not recognized, read the address if that matters."""
+    title = re.sub(r"[\u200b\u200e]|^\(\d+\)\s*", "", title).replace("\xa0", " ").casefold()
+    parts = [part.strip() for part in re.split(r"\s+[-–—|·]\s+|:\s", title)]
+    while len(parts) > 1 and BROWSER_NAME.match(parts[-1]):
+        parts.pop()
+    known = MAIL_TITLES.search(title) or WORK_TITLES.search(title) or CHAT_TITLES.search(title)
+    return parts[-1] in AI_SITES or parts[0] in AI_SITES and not known
+
+
+def place(process, title, groups=None):
+    """The kind of writing an app is for. groups holds the user's own choices: an app, or words in a browser tab's title."""
+    process, groups = process.lower(), {name.lower(): kind for name, kind in (groups or {}).items()}
     if process in BROWSERS:
-        return "chat" if CHAT_TITLES.search(title) else "email" if MAIL_TITLES.search(title) else ""
-    return "chat" if process in CHATS else "email" if process in MAILS else "code" if process in EDITORS else ""
+        for name, kind in groups.items():
+            if name not in BROWSERS and re.search(rf"(?<!\w){re.escape(name)}(?!\w)", title, re.I):
+                return kind
+        for kind, found in (("ai", ai_site(title)), ("work", WORK_TITLES.search(title)), ("personal", CHAT_TITLES.search(title)),
+                            ("email", MAIL_TITLES.search(title))):
+            if found:
+                return kind
+    if process in groups:
+        return groups[process]
+    for kind, apps in ("work", WORK_CHATS), ("personal", CHATS), ("email", MAILS), ("code", EDITORS), ("ai", AI_APPS):
+        if process in apps:
+            return kind
+    return "other"
 
 
 @dataclass(frozen=True)
@@ -69,23 +101,72 @@ def normalize(text):
     return re.sub(r"[^\w]+", " ", text.casefold()).strip()
 
 
+LINE_BREAK = re.compile(r"\\\\n|\\n")  # "\\n" is a line break and "\\\\n" the characters themselves, as in C:\\notes.
+
+
+def macro_rows(text):
+    """The (command, replacement) entries in the stored lines, including unfinished ones."""
+    for line in text.splitlines():
+        if line.strip():
+            command, _, payload = line.partition("=>")
+            yield command.strip(), LINE_BREAK.sub(lambda match: "\n" if len(match[0]) == 2 else "\\n", payload.strip())
+
+
+def rows_to_macros(rows):
+    """Store entries as the lines that every version of Notype reads."""
+    lines = []
+    for command, payload in rows:
+        if "=>" in command:
+            raise ValueError("What you say cannot contain =>.")
+        payload = payload.strip().replace("\\n", "\\\\n").replace("\r\n", "\n").replace("\n", "\\n")
+        lines.append(f"{' '.join(command.split())} => {payload}")
+    text = "\n".join(lines)
+    parse_macros(text)
+    return text
+
+
 def parse_macros(text):
     macros = {}
-    for line in text.splitlines():
-        if not line.strip():
-            continue
-        command, separator, payload = line.partition("=>")
+    for command, payload in macro_rows(text):
         normalized = normalize(command)
-        if not separator or not normalized or not payload.strip():
-            raise ValueError("Each voice macro needs a command and replacement separated by =>.")
+        if not normalized or not payload.strip():
+            raise ValueError("Each snippet needs the words you say and the text to insert.")
         if normalized in macros:
-            raise ValueError("Voice macro commands must be unique.")
-        macros[normalized] = payload.strip().replace("\\n", "\n")
+            raise ValueError("Two snippets cannot use the same words.")
+        macros[normalized] = payload
     return macros
 
 
 def macro_text(transcript, macros):
     return parse_macros(macros).get(normalize(transcript))
+
+
+def hold_snippets(text, macros, one_line=False):
+    """Swap each snippet's trigger inside a sentence for a marker. Returns the text and what the markers stand for.
+
+    one_line leaves out snippets with line breaks, which a terminal would run as commands."""
+    held = {}
+    triggers = {trigger: payload for trigger, payload in parse_macros(macros).items() if not (one_line and "\n" in payload)}
+
+    def mark(match):
+        marker = f"\u27e6{len(held) + 1}\u27e7"
+        if (payload := triggers.get(normalize(match[0]))) is None:
+            return match[0]
+        held[marker] = payload
+        return marker
+    if triggers and "\u27e6" not in text:
+        spoken = "|".join(r"[^\w\n]{1,3}".join(map(re.escape, trigger.split())) for trigger in sorted(triggers, key=len, reverse=True))
+        text = re.sub(rf"(?<!\w)(?:{spoken})(?!\w)", mark, text, flags=re.I)
+    return text, held
+
+
+def fill_snippets(text, held):
+    """Put the snippets back exactly as stored, or return None when a marker was lost or repeated."""
+    if not held:
+        return text
+    if any(text.count(marker) != 1 for marker in held) or text.count("\u27e6") != len(held):
+        return None
+    return re.sub("\u27e6\\d+\u27e7", lambda match: held.get(match[0], match[0]), text)
 
 
 def split_submit(text, enabled):

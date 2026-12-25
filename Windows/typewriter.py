@@ -5,35 +5,33 @@ from datetime import datetime
 from pathlib import Path
 import json
 import random
-import threading
 from array import array
 import math
-import queue
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from tkinter.font import Font
-import winsound
 
 from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageFont, ImageTk
 
 from letters import (DEFAULT_STYLE, FLOWERS, FORMATS, INKS, LIMIT, MARGINS, PAPERS, STAMPS, SWIFT_EPOCH,
                      Letter, LetterStore, block_text, export_letter, render_letter, resource_path, ribbon_color)
 from sketch import render_block
-from provider import wav_bytes
+from audio import SPEAKER
+from sounds import RATE
 import theme
-from theme import FIELD, GREEN, SANS, TYPE, mix, px
+from theme import GREEN, PAGE, SANS, TYPE, mix, px
 
-PAPER = "#ece7dc"
+PAPER = "#fbf8f1"
 FINISHES = {"Walnut": "#694a36", "Cherry": "#904e36", "Ebony": "#242422", "Cream enamel": "#e8e2d7",
             "Sea glass": "#8eb9ad", "Brass": "#c6a36b"}
 RAILS = {"Chrome": "#a5a8a7", "Gunmetal": "#5e6264", "Brass": "#b39764"}
 
 
 def typewriter_audio(bell=False):
-    rate = 16000
+    rate = RATE
     duration = 0.14 if bell else 0.032
     count = int(duration * rate)
-    noise = random.Random(42)
+    noise, hiss = random.Random(42), 0.0
     samples = array("h")
     for index in range(count):
         time = index / rate
@@ -41,31 +39,19 @@ def typewriter_audio(bell=False):
         if bell:
             value = (math.sin(2 * math.pi * 1600 * time) + 0.35 * math.sin(2 * math.pi * 2810 * time)) * 2200
         else:
-            value = (noise.uniform(-1, 1) + .5 * math.sin(2 * math.pi * 510 * time)) * 3500
+            hiss = noise.uniform(-1, 1) if index % 2 == 0 else hiss
+            value = (hiss + .5 * math.sin(2 * math.pi * 510 * time)) * 3500
         samples.append(int(value * envelope))
-    return wav_bytes(samples.tobytes(), rate)
+    return samples.tobytes()
 
 
 class TypewriterSounds:
     def __init__(self):
-        self.queue = queue.Queue(maxsize=2)
         self.clack = typewriter_audio()
         self.bell = typewriter_audio(True)
-        threading.Thread(target=self.play, daemon=True).start()
 
     def emit(self, bell=False):
-        try:
-            self.queue.put_nowait(self.bell if bell else self.clack)
-        except queue.Full:
-            pass
-
-    def play(self):
-        while True:
-            data = self.queue.get()
-            try:
-                winsound.PlaySound(data, winsound.SND_MEMORY)
-            except RuntimeError:
-                pass
+        SPEAKER.play(self.bell if bell else self.clack)
 
 
 class TypewriterDesk:
@@ -119,7 +105,7 @@ class TypewriterDesk:
         body.pack(fill="both", expand=True)
         sidebar = ttk.Frame(body, padding=px(0, 0, 18, 0))
         sidebar.pack(side="left", fill="y")
-        ttk.Label(sidebar, text="Your letters", font=(TYPE, 15)).pack(anchor="w", pady=px(2, 10))
+        theme.headline(sidebar, "Your *letters*", 40).pack(anchor="w", pady=px(0, 6))
         theme.search(sidebar, self.query, width=22).pack(fill="x")
         self.query.trace_add("write", lambda *_: self.refresh())
         self.delete_button = theme.button(sidebar, "Delete", self.delete_restore)
@@ -130,7 +116,7 @@ class TypewriterDesk:
         theme.Switch(trash, self.trash).pack(side="right")
         self.trash.trace_add("write", lambda *_: self.refresh())
         theme.button(sidebar, "New letter", self.new, "Primary.").pack(side="bottom", fill="x")
-        self.list = theme.listbox(sidebar, 6, width=25, font=("Courier New", 10))
+        self.list = theme.listbox(sidebar, 6, "No letters to show.", width=25)
         self.list.master.pack(fill="both", expand=True, pady=px(8, 10))
         self.list.bind("<<ListboxSelect>>", self.select)
 
@@ -139,12 +125,12 @@ class TypewriterDesk:
         # The toolbar goes in before the paper, which takes whatever height is left.
         toolbar = ttk.Frame(desk)
         toolbar.pack(side="bottom", fill="x", pady=px(12, 0))
-        ttk.Label(toolbar, textvariable=self.count, font=("Courier New", 9), foreground=theme.SOFT).pack(side="right")
+        ttk.Label(toolbar, textvariable=self.count, style="Hint.TLabel").pack(side="right")
         for title, command in (("Style", self.style_dialog), ("Share / export", self.export_menu),
                                ("First line", self.first_line), ("Mini", self.open_mini)):
             theme.button(toolbar, title, command).pack(side="left", padx=px(0, 6))
-        self.paper = tk.Frame(desk, background=PAPER, highlightthickness=1, highlightbackground="#cfc7b7",
-                              highlightcolor="#cfc7b7")
+        self.paper = tk.Frame(desk, background=PAPER, highlightthickness=1, highlightbackground=theme.EDGE,
+                              highlightcolor=theme.EDGE)
         self.paper.pack(fill="both", expand=True)
         self.machine = tk.Canvas(self.paper, height=px(68), background=PAPER, highlightthickness=0)
         self.machine.pack(fill="x")
@@ -154,11 +140,11 @@ class TypewriterDesk:
         self.stop_carriage = None
         self.editor = tk.Text(self.paper, wrap="word", undo=True, font=(TYPE, 14), background=PAPER, width=20, height=4,
                               foreground=INKS["black"], insertbackground=GREEN, padx=px(30), pady=px(14),
-                              selectbackground=GREEN, selectforeground=FIELD,
+                              selectbackground=GREEN, selectforeground=theme.FIELD,
                               relief="flat", borderwidth=0, highlightthickness=0, spacing1=px(3), spacing3=px(4))
         self.editor.pack(fill="both", expand=True)
         self.hint = tk.Label(self.paper, text="Start typing, or use your shortcut and speak.", font=(TYPE, 13),
-                             foreground="#8d8577", background=PAPER, cursor="xterm", justify="left")
+                             foreground="#7a7263", background=PAPER, cursor="xterm", justify="left")
         self.hint.bind("<Button-1>", lambda _event: self.editor.focus_set())
         self.editor.bind("<Configure>", self.resized)
         self.editor.tag_configure("struck", overstrike=True)
@@ -273,7 +259,7 @@ class TypewriterDesk:
             self.mini.attributes("-topmost", True)
             self.mini.configure(background=PAPER)
             self.mini.protocol("WM_DELETE_WINDOW", self.close_mini)
-            ttk.Label(self.mini, text="notype  ·  quick letter", font=(TYPE, 12), foreground=theme.SOFT).pack(pady=px(11, 2))
+            ttk.Label(self.mini, text="notype  ·  quick letter", font=(TYPE, 12), foreground=theme.SOFT, background=PAPER).pack(pady=px(11, 2))
             self.mini_editor = tk.Text(self.mini, font=("Special Elite", 13), wrap="word", undo=True,
                                        background=PAPER, foreground=INKS["black"], padx=px(16), pady=px(10), relief="flat",
                                        insertbackground=GREEN, highlightthickness=0)
@@ -347,7 +333,7 @@ class TypewriterDesk:
             group = date.strftime("%B %Y")
             if group != month:
                 self.list.insert("end", group.upper())
-                self.list.itemconfigure("end", foreground=theme.SOFT, selectbackground=FIELD, selectforeground=theme.SOFT)
+                self.list.itemconfigure("end", foreground=theme.SOFT, selectbackground=theme.FIELD, selectforeground=theme.SOFT)
                 self.rows.append(None)
                 month = group
             flower = "✳ " if note.flower != "none" else "  "
@@ -813,7 +799,7 @@ class TypewriterDesk:
         dialog = tk.Toplevel(self.parent)
         dialog.title("Letter settings")
         dialog.transient(self.parent.winfo_toplevel())
-        dialog.configure(background=theme.CREAM)
+        dialog.configure(background=theme.PAGE)
         dialog.resizable(False, False)
         frame = ttk.Frame(dialog, padding=px(22, 14, 22, 18))
         frame.pack(fill="both", expand=True)
@@ -850,7 +836,7 @@ class TypewriterDesk:
         card = theme.section(right, "Desk lamp")
         card.switch("Lamp on", self.lamp)
         for label, variable in (("Warmth", self.warmth), ("Intensity", self.intensity), ("Beam", self.beam)):
-            card.row(label).add(ttk.Scale(card, from_=0, to=1, variable=variable, style="Card.Horizontal.TScale", length=px(150)))
+            card.row(label).add(ttk.Scale(card, from_=0, to=1, variable=variable, style="Horizontal.TScale", length=px(150)))
 
         def apply():
             for name, variable in variables.items():

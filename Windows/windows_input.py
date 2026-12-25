@@ -56,6 +56,7 @@ user32.RegisterHotKey.restype = wt.BOOL
 user32.UnregisterHotKey.argtypes = [wt.HWND, ct.c_int]
 user32.GetMessageW.argtypes = [ct.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT]
 user32.GetMessageW.restype = ct.c_int
+user32.PeekMessageW.argtypes = [ct.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT, wt.UINT]
 user32.PostThreadMessageW.argtypes = [wt.DWORD, wt.UINT, wt.WPARAM, wt.LPARAM]
 kernel32.GetCurrentThreadId.restype = wt.DWORD
 kernel32.CreateEventW.argtypes = [ct.c_void_p, wt.BOOL, wt.BOOL, wt.LPCWSTR]
@@ -197,8 +198,11 @@ class Shortcut:
 
 
 def get_shortcuts(settings):
-    shortcuts = {name: shortcut for name in ("hold", "toggle", "paste", "ask")
+    shortcuts = {name: shortcut for name in ("hold", "toggle", "paste", "ask", "undo")
                  if (shortcut := Shortcut.parse(getattr(settings, name))) is not None}
+    for index, item in enumerate(settings.rewrites):
+        if item["shortcut"].strip() and (shortcut := Shortcut.parse(item["shortcut"])) is not None:
+            shortcuts[f"rewrite_{index}"] = shortcut
     if settings.edit_mode and settings.edit_style == "Manual":
         extra = MODIFIERS.get(settings.edit_modifier.lower())
         if not extra:
@@ -222,7 +226,7 @@ def get_shortcuts(settings):
                 if left and right and left != right:
                     disjoint = True
             if not disjoint:
-                raise ValueError("Hold, toggle, Paste Again, Ask Notype, and Edit Mode must have distinct shortcuts.")
+                raise ValueError("Every shortcut must be different, including Ask Notype and Edit Mode.")
     return shortcuts
 
 
@@ -258,11 +262,18 @@ def press_enter(target):
     return user32.SendInput(2, array, ct.sizeof(Input)) == 2
 
 
+# These paste with Shift+Insert, while Ctrl+V may be a control character. Other terminals were not tried, so text is typed there.
+PASTING_TERMINALS = ("windowsterminal", "cmd", "powershell", "pwsh", "conhost", "mintty")
+TERMINAL_PASTE = 5000  # Windows Terminal asks before it pastes more than this.
+
+
 def paste_keys(target):
     if not target or focused_target() != target or not modifiers_released():
         return False
-    events = [Input(1, InputData(keyboard=KeyboardInput(key, 0, flags, 0, 0)))
-              for key, flags in ((0x11, 0), (0x56, 0), (0x56, 2), (0x11, 2))]
+    keys = ((0x11, 0), (0x56, 0), (0x56, 2), (0x11, 2))
+    if window_metadata(target)[0].lower() in PASTING_TERMINALS:
+        keys = ((0x10, 0), (0x2D, 1), (0x2D, 3), (0x10, 2))  # Without the extended flag, Insert is a number-pad key.
+    events = [Input(1, InputData(keyboard=KeyboardInput(key, 0, flags, 0, 0))) for key, flags in keys]
     array = (Input * len(events))(*events)
     return user32.SendInput(len(array), array, ct.sizeof(Input)) == len(array)
 
@@ -296,6 +307,31 @@ def running_apps():
     return apps
 
 
+class ProcessEntry(ct.Structure):
+    _fields_ = [("size", wt.DWORD), ("usage", wt.DWORD), ("process", wt.DWORD), ("heap", ct.c_void_p), ("module", wt.DWORD),
+                ("threads", wt.DWORD), ("parent", wt.DWORD), ("priority", wt.LONG), ("flags", wt.DWORD), ("name", wt.WCHAR * 260)]
+
+
+def program_of(process):
+    """The file name of a process in small letters. For a web view, that of the app it belongs to, such as Teams."""
+    snapshot = ct.WinDLL("kernel32").CreateToolhelp32Snapshot
+    snapshot.restype = wt.HANDLE
+    handle, entry, known = wt.HANDLE(snapshot(2, 0)), ProcessEntry(size=ct.sizeof(ProcessEntry)), {}
+    try:
+        more = kernel32.Process32FirstW(handle, ct.byref(entry))
+        while more:
+            known[entry.process] = entry.parent, entry.name.lower()
+            more = kernel32.Process32NextW(handle, ct.byref(entry))
+    finally:
+        kernel32.CloseHandle(handle)
+    parent, name = known.get(process, (0, ""))
+    for _ in range(5):
+        if name != "msedgewebview2.exe":
+            break
+        parent, name = known.get(parent, (0, ""))
+    return name
+
+
 def window_metadata(target):
     if not target:
         return "", ""
@@ -314,6 +350,10 @@ def window_metadata(target):
                 name = PureWindowsPath(path.value).stem
         finally:
             kernel32.CloseHandle(access)
+    kind = ct.create_unicode_buffer(32)
+    if (name.lower() not in PASTING_TERMINALS and user32.GetClassNameW(handle, kind, len(kind))
+            and kind.value == "ConsoleWindowClass"):
+        name = "conhost"  # A console window goes by the name of the program running in it.
     return name, title.value[:200]
 
 
@@ -445,11 +485,46 @@ def replace_native(target, original, text):
     return bool(after and after[1].encode("utf-16-le") == expected)
 
 
+def select_native(target, shown):
+    """Select the text Notype inserted in a native control, if it is still there exactly. Returns the field, or None."""
+    current = native_field(target)
+    if not current or not shown:
+        return None
+    field, text = current
+    wanted = normalize_native_newlines(shown, field.richedit)
+    bounds = native_char_bounds(text, field.selection, field.richedit)
+    if bounds and text[:bounds[1]].endswith(wanted):
+        start = bounds[1] - len(wanted)  # Right before the caret, where inserting left it.
+    elif text.count(wanted) == 1:
+        start = text.index(wanted)
+    else:
+        return None
+    if continues(shown, text[start + len(wanted):]):
+        return None
+
+    def offset(index):
+        lines = text.count("\r\n", 0, index) if field.richedit else 0
+        return len(text[:index].encode("utf-16-le")) // 2 - lines
+    span = offset(start), offset(start + len(wanted))
+    try:
+        send_message(field.handle, 0x00B1, *span)  # EM_SETSEL
+    except OSError:
+        return None
+    selected = native_field(target)
+    return selected[0] if selected and selected[1] == text and selected[0].selection == span else None
+
+
+def continues(text, following):
+    """True when the user has typed on to the last word, as in "ok" and "okay"."""
+    return text[-1:].isalnum() and following[:1].isalnum()
+
+
 class Hotkey:
     def __init__(self, messages, shortcuts):
         self.messages = messages
         self.shortcuts = shortcuts
         self.thread_id = None
+        self.escaping = False
         self.ready = threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
@@ -457,6 +532,7 @@ class Hotkey:
     def run(self):
         self.thread_id = kernel32.GetCurrentThreadId()
         message = wt.MSG()
+        user32.PeekMessageW(ct.byref(message), None, 0, 0, 0)  # Creates the queue, so no request to this thread is missed.
         registered = {}
         hook_shortcuts = {}
         for identifier, (name, shortcut) in enumerate(self.shortcuts.items(), 1):
@@ -468,18 +544,30 @@ class Hotkey:
             else:
                 self.messages.put(("hotkey_error", name))
         hook = KeyboardHook(hook_shortcuts, self.messages, self.shortcuts) if hook_shortcuts else None
+        escape = None
         self.ready.set()
-        if not registered and not (hook and hook.handle):
-            return
         try:
             while user32.GetMessageW(ct.byref(message), None, 0, 0) > 0:
-                if message.message == 0x0312 and message.wParam in registered:
+                if message.message == 0x0312 and message.wParam == ESCAPE_ID:
+                    self.messages.put(("cancel", None))
+                elif message.message == 0x0312 and message.wParam in registered:
                     self.messages.put((registered[message.wParam], focused_target()))
+                elif message.message == ESCAPE_REQUEST:
+                    if escape:
+                        escape.close()
+                    escape = EscapeKey(self.messages) if message.wParam else None
         finally:
+            if escape:
+                escape.close()
             if hook:
                 hook.close()
             for identifier in registered:
                 user32.UnregisterHotKey(None, identifier)
+
+    def escape(self, wanted):
+        """Take Esc from other apps while a dictation is active, and give it back as soon as it is not."""
+        if wanted != self.escaping and self.ready.is_set():
+            self.escaping = bool(user32.PostThreadMessageW(self.thread_id, ESCAPE_REQUEST, int(wanted), 0)) and wanted
 
     def close(self):
         if self.ready.wait(timeout=1) and self.thread.is_alive():
@@ -490,6 +578,9 @@ class Hotkey:
 class LowLevelKeyboard(ct.Structure):
     _fields_ = [("vk", wt.DWORD), ("scan", wt.DWORD), ("flags", wt.DWORD),
                 ("time", wt.DWORD), ("extra", ct.c_size_t)]
+
+
+ESCAPE_ID, ESCAPE_REQUEST = 0x4E54, 0x8001  # WM_APP + 1
 
 
 class LowLevelMouse(ct.Structure):
@@ -504,6 +595,33 @@ user32.CallNextHookEx.restype = ct.c_ssize_t
 user32.UnhookWindowsHookEx.argtypes = [wt.HANDLE]
 kernel32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
 kernel32.GetModuleHandleW.restype = wt.HMODULE
+
+
+class EscapeKey:
+    """Esc, held only while a dictation is active. Create and close it on the hotkey thread."""
+
+    def __init__(self, messages):
+        self.messages, self.down = messages, False
+        user32.RegisterHotKey(None, ESCAPE_ID, 0x4000, 0x1B)
+        # Windows reserves Ctrl+Esc and Ctrl+Shift+Esc, so Esc with a held shortcut needs a hook.
+        self.callback = HOOK_CALLBACK(self.handle_event)
+        self.handle = user32.SetWindowsHookExW(13, self.callback, kernel32.GetModuleHandleW(None), 0)
+
+    def handle_event(self, code, message, data):
+        if code >= 0 and ct.cast(data, ct.POINTER(LowLevelKeyboard)).contents.vk == 0x1B:
+            down = message in (0x0100, 0x0104)
+            if down and not self.down:
+                self.messages.put(("cancel", None))
+            if down or self.down:
+                self.down = down
+                return 1
+        return user32.CallNextHookEx(self.handle, code, message, data)
+
+    def close(self):
+        user32.UnregisterHotKey(None, ESCAPE_ID)
+        if self.handle:
+            user32.UnhookWindowsHookEx(self.handle)
+            self.handle = None
 
 
 class KeyboardHook:
@@ -604,6 +722,18 @@ class KeyboardHook:
             user32.UnhookWindowsHookEx(self.mouse_handle)
         if self.handle:
             user32.UnhookWindowsHookEx(self.handle)
+
+
+class LastInput(ct.Structure):
+    _fields_ = [("size", wt.UINT), ("time", wt.DWORD)]
+
+
+def idle_seconds():
+    """How long nobody has touched the keyboard or mouse."""
+    last = LastInput(size=ct.sizeof(LastInput))
+    if not user32.GetLastInputInfo(ct.byref(last)):
+        return 0
+    return ((kernel32.GetTickCount() - last.time) & 0xffffffff) / 1000
 
 
 class SingleInstance:

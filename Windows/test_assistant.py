@@ -5,11 +5,11 @@ import assistant
 import context
 from context import Snapshot
 from pipeline import process_request, process_text
-from prompts import SPEECH_PROMPT, TONES
+from prompts import AI_PROMPT, SPEECH_PROMPT, STYLES, TONES, tone
 from provider import ProviderError, cleanup
 from routing import place
 from settings import Settings
-from transcript import distrust_empty, executed_instruction
+from transcript import distrust_empty, drops_details, executed_instruction
 from voice_profile import names
 from windows_input import get_shortcuts
 
@@ -49,9 +49,9 @@ class SpeechAndToneTests(unittest.TestCase):
         return messages[0]["content"], messages[1]["content"]
 
     def test_changes_of_mind_and_tone_reach_the_model(self):
-        prompt, _ = self.sent(place="chat")
+        prompt, _ = self.sent(tone=tone("personal", {}))
         self.assertIn(SPEECH_PROMPT.strip(), prompt)
-        self.assertIn(TONES["chat"], prompt)
+        self.assertIn(TONES["personal"], prompt)
 
     def test_custom_prompts_are_not_extended_with_the_built_in_rules(self):
         self.assertNotIn(SPEECH_PROMPT.strip(), self.sent(custom_prompt="Only fix commas.")[0])
@@ -63,19 +63,86 @@ class SpeechAndToneTests(unittest.TestCase):
     def test_taking_everything_back_is_not_a_failure(self):
         spoken = "please tell the whole team that the meeting on friday has been moved to monday scratch that"
         self.assertFalse(distrust_empty(spoken))
+        self.assertFalse(distrust_empty(spoken.replace("scratch that", "scratched that")))  # As speech models often hear it
         self.assertTrue(distrust_empty(spoken.removesuffix(" scratch that")))
         self.assertFalse(executed_instruction("write the long report about budgets and hiring scratch that lunch at noon",
                                               "Lunch at noon."))
 
     def test_places(self):
-        self.assertEqual([place("Discord", ""), place("chrome", "Inbox - Gmail"), place("Code", "main.py"), place("notepad", "x")],
-                         ["chat", "email", "code", ""])
+        for process, title, kind in (
+            ("Slack", "", "work"), ("Discord", "", "personal"), ("Code", "main.py", "code"), ("claude", "", "ai"), ("notepad", "x", "other"),
+            ("chrome", "Inbox - Gmail - Google Chrome", "email"), ("chrome", "WhatsApp - Google Chrome", "personal"),
+            ("chrome", "Trip plan - Claude - Google Chrome", "ai"), ("firefox", "ChatGPT — Mozilla Firefox", "ai"),
+            ("msedge", "Slack bot idea - Claude - Personal - Microsoft\u200b Edge", "ai"),
+            ("chrome", "Claude: news - wren@example.com - Gmail - Google Chrome", "email"),
+            ("chrome", "Why Claude Monet painted lilies - Google Chrome", "other"),
+        ):
+            self.assertEqual(place(process, title), kind, (process, title))
+
+    def test_the_users_own_groups_win(self):
+        groups = {"Notepad": "email", "zyntrix desk": "work", "Discord": "work", "chrome": "personal"}
+        self.assertEqual([place("notepad", "x", groups), place("Discord", "", groups), place("chrome", "Tickets - Zyntrix Desk", groups),
+                          place("chrome", "News", groups), place("chrome", "Inbox - Gmail", groups)],
+                         ["email", "work", "work", "personal", "email"])
+
+    def test_each_place_uses_its_own_style_and_strength(self):
+        settings = Settings(styles={"email": "Formal", "work": "short and warm"}, place_levels={"email": "High", "code": "None"})
+        for kind, wanted, level in (("email", STYLES["Formal"], "High"), ("work", "short and warm", "Light"), ("other", "", "Light")):
+            with patch("pipeline.cleanup", return_value="Hi") as clean:
+                process_text("hi", settings, "key", Snapshot(place=kind), "Global")
+            self.assertIn(wanted, clean.call_args.kwargs["tone"])
+            self.assertEqual((clean.call_args.kwargs["level"], bool(clean.call_args.kwargs["tone"])), (level, bool(wanted)))
+        with patch("pipeline.cleanup") as clean:
+            process_text("hi", settings, "key", Snapshot(place="code"), "Global")
+            clean.assert_not_called()
+
+    def test_prompts_for_ai_apps_keep_every_condition(self):
+        spoken = ("I need a script that reads a csv file and it should skip empty rows and don't use pandas and handle 10,000 lines "
+                  "and print the total for each customer")
+        good = ("I need a script that reads a CSV file.\n- Skip empty rows.\n- Don't use pandas.\n- Handle 10000 lines.\n"
+                "- Print the total for each customer.")
+        self.assertFalse(drops_details(spoken, good))
+        for bad in (good.replace("10000 lines", "many lines"), good.replace("Don't use", "Use"), "Skip rows without pandas, 10000 lines."):
+            self.assertTrue(drops_details(spoken, bad), bad)
+        # A limit may change its form: "skip" and "skips" are the same condition.
+        self.assertFalse(drops_details(spoken, "Write a script that reads a CSV file, skips empty rows, doesn’t use pandas, handles 10000 lines "
+                                               "and prints the total for each customer."))
+        self.assertFalse(drops_details("round the total to 2 decimals", "Round the total to two decimals."))
+        self.assertTrue(drops_details("round the total to 2 decimals", "Round the total to three decimals."))
+        with patch("provider.completion_request", return_value=reply("Write a CSV script.")) as request:
+            result = process_text(spoken, Settings(cleanup_level="High", fallback_model="", strong_prompts=False), "key", Snapshot(place="ai"), "Global")
+        self.assertEqual(result.text, spoken)
+        prompt = request.call_args.args[0]["messages"][0]["content"]
+        self.assertGreater(prompt.index(AI_PROMPT.strip()), prompt.index("Cleanup strength: High"))
+        self.assertIn("already clean and punctuated", prompt)  # Speech models punctuate, and such text used to stay one paragraph.
 
     def test_tone_can_be_turned_off(self):
-        for wanted, expected in ((True, "chat"), (False, "")):
+        for wanted, expected in ((True, TONES["work"]), (False, "")):
             with patch("pipeline.cleanup", return_value="Hi") as clean:
-                process_text("hi", Settings(match_tone=wanted), "key", Snapshot(place="chat"), "Global")
-            self.assertEqual(clean.call_args.kwargs["place"], expected)
+                process_text("hi", Settings(match_tone=wanted), "key", Snapshot(place="work"), "Global")
+            self.assertEqual(clean.call_args.kwargs["tone"], expected)
+
+    def test_strength_reaches_the_model_and_none_makes_no_request(self):
+        self.assertNotIn("Cleanup strength", self.sent()[0])
+        for level in ("Medium", "High"):
+            self.assertIn(f"Cleanup strength: {level}", self.sent(level=level)[0])
+            self.assertEqual("must be clearly shorter" in self.sent(level=level)[0], level == "High")
+        for language, calls in (("", 0), ("Spanish", 1)):
+            with patch("pipeline.cleanup", return_value="hola") as clean:
+                process_text("um hi", Settings(cleanup_level="None", language=language), "key", Snapshot(), "Global")
+            self.assertEqual(clean.call_count, calls)
+
+    def test_a_shortcut_overrides_the_strength(self):
+        for preference, level in (("High", "High"), ("Global", "Medium"), ("Cleanup", "Light")):
+            with patch("pipeline.cleanup", return_value="Hi") as clean:
+                process_text("hi", Settings(cleanup_level="Medium"), "key", Snapshot(), preference)
+            self.assertEqual(clean.call_args.kwargs["level"], level)
+
+    def test_an_answered_question_is_refused_at_high(self):
+        spoken = "what is the capital of synthetica"
+        with patch("provider.completion_request", return_value=reply("The capital of Synthetica is Zyntrix.")):
+            result = process_text(spoken, Settings(cleanup_level="High", fallback_model=""), "key", Snapshot(), "Global")
+        self.assertEqual(result.text, spoken)
 
     def test_names_ignore_sentence_starts_and_days(self):
         self.assertEqual(dict(names("Dinner with Wrenlow on Friday. Wrenlow likes Zyntrix, Juniper and Marlow Street.")),
@@ -101,6 +168,7 @@ class AssistantTests(unittest.TestCase):
 
     def test_ask_shortcut_must_be_distinct(self):
         self.assertIn("ask", get_shortcuts(Settings()))
+        self.assertIn("undo", get_shortcuts(Settings()))
         with self.assertRaises(ValueError):
             get_shortcuts(Settings(ask=Settings().hold))
 

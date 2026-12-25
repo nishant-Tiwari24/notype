@@ -17,6 +17,19 @@ def entries(vocabulary):
             yield heard, term
 
 
+def rows_to_text(rows):
+    """Store (heard, term) entries as the lines that every version of Notype reads."""
+    lines = []
+    for heard, term in rows:
+        heard, term = " ".join(heard.split()), " ".join(term.split())
+        if not term:
+            raise ValueError("Enter the word as it should be written.")
+        if ARROW in heard + term:
+            raise ValueError("A word cannot contain =>.")
+        lines.append(f"{heard} {ARROW} {term}" if heard else term)
+    return "\n".join(dict.fromkeys(lines))
+
+
 def terms(vocabulary):
     return list(dict.fromkeys(term for _, term in entries(vocabulary)))
 
@@ -39,10 +52,12 @@ def distinctive(term):
 
 def apply(text, vocabulary):
     """Use the dictionary's spellings, on whole words only."""
+    folded = text.casefold()
     for heard, term in entries(vocabulary):
         for spelling, flags in ((heard, 0), (term if distinctive(term) else "", re.I)):
-            if spelling:
+            if spelling and spelling.casefold() in folded:  # Most of a long list is not in the text.
                 text = re.sub(rf"(?<!\w){re.escape(spelling)}(?!\w)", lambda _match: term, text, flags=flags)
+                folded = text.casefold()
     return text
 
 

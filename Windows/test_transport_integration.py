@@ -3,11 +3,13 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import threading
+import time
 import unittest
+from unittest.mock import patch
 
 from context import Snapshot
-from pipeline import process_audio
-from provider import USER_AGENT, wav_bytes
+from pipeline import COOLDOWNS, process_audio, speech_to_text
+from provider import ProviderError, USER_AGENT, wav_bytes
 from settings import Settings
 
 
@@ -26,6 +28,13 @@ class TestProvider(BaseHTTPRequestHandler):
             self.send_error(403)
             return
         body = self.rfile.read(int(self.headers["Content-Length"]))
+        self.server.keys = [*getattr(self.server, "keys", []), self.headers.get("Authorization")]
+        if failure := getattr(self.server, "failure", None):
+            if failure == "slow":
+                time.sleep(1.5)
+            else:
+                self.send_error(failure)
+            return
         if self.path == "/v1/audio/transcriptions":
             self.server.transcription = body
             response = {"text": "Um synthetic recording"}
@@ -50,7 +59,7 @@ class TransportTests(unittest.TestCase):
         thread.start()
         try:
             url = f"http://127.0.0.1:{server.server_port}/v1"
-            settings = Settings(vocabulary="heard => Zyntrix\nWrenlow", transcription_url=url, cleanup_url=url, transcription_language="en")
+            settings = Settings(vocabulary="heard => Zyntrix\nWrenlow", transcription_url=url, cleanup_url=url, languages="en")
             audio = wav_bytes(b"\x00\x00" * 800, 16000)
             result = process_audio(audio, settings, "test", "test", Snapshot(), "Global")
             self.assertEqual(result.raw, "Um synthetic recording")
@@ -64,6 +73,54 @@ class TransportTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join()
+
+
+class BackupSpeechTests(unittest.TestCase):
+    def setUp(self):
+        self.main, self.backup = (self.serve() for _ in range(2))
+        COOLDOWNS.clear()
+        self.addCleanup(COOLDOWNS.clear)
+        self.audio = wav_bytes(b"\x00\x00" * 800, 16000)
+
+    def serve(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), TestProvider)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        server.keys, server.url = [], f"http://127.0.0.1:{server.server_port}/v1"
+        return server
+
+    def hear(self, main=None):
+        settings = Settings(transcription_url=main or self.main.url, backup_url=self.backup.url, backup_model="local-model")
+        return speech_to_text(self.audio, settings, "main-key", backup_key="backup-key")
+
+    def test_backup_answers_when_the_main_service_is_down_and_keys_stay_apart(self):
+        for failure in (503, 429):
+            COOLDOWNS.clear()
+            self.main.failure, self.main.keys, self.backup.keys = failure, [], []
+            self.assertEqual(self.hear(), "Um synthetic recording")
+            self.assertEqual(self.hear(), "Um synthetic recording")  # The main service is resting, so it is not asked.
+            self.assertEqual((self.main.keys, self.backup.keys), (["Bearer main-key"], ["Bearer backup-key"] * 2))
+        self.assertIn(b"local-model", self.backup.transcription)
+
+    def test_unreachable_and_slow_services(self):
+        self.assertEqual(self.hear("http://127.0.0.1:9/v1"), "Um synthetic recording")
+        self.main.failure = "slow"
+        with patch("pipeline.min", side_effect=lambda *_: .3, create=True):  # The scaled limit is six seconds or more.
+            self.assertEqual(self.hear(), "Um synthetic recording")
+
+    def test_rejected_key_never_reaches_the_backup(self):
+        for failure in (401, 403, 400):
+            self.main.failure = failure
+            with self.assertRaises(ProviderError):
+                self.hear()
+        self.assertEqual(self.backup.keys, [])
+
+    def test_a_resting_main_service_is_still_asked_when_the_backup_fails(self):
+        self.main.failure = 503
+        self.hear()
+        self.main.failure, self.backup.failure = None, 500
+        self.assertEqual(self.hear(), "Um synthetic recording")
 
 
 if __name__ == "__main__":
