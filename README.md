@@ -115,6 +115,17 @@ Want a single `.exe`? See [Windows/README.md](./Windows/README.md#build-a-portab
 
 </details>
 
+<details>
+<summary><strong>Windows</strong> (development preview, Rust)</summary>
+
+A native Rust implementation is being developed in [windows-notype/](./windows-notype/README.md),
+mirroring the Linux port: WASAPI capture, Windows Credential Manager storage, opt-in
+hold/toggle global shortcuts, tray operation and opt-in paste insertion. It is
+**not a production release** — see [docs/windows-notype/STATUS.md](./docs/windows-notype/STATUS.md)
+for implemented features and release blockers.
+
+</details>
+
 ### 2. Add a free API key
 
 Get a free key from [Groq](https://console.groq.com/keys) and paste it into Notype's setup window. That's the only account you need.
