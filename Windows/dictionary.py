@@ -54,9 +54,9 @@ def apply(text, vocabulary):
     """Use the dictionary's spellings, on whole words only."""
     folded = text.casefold()
     for heard, term in entries(vocabulary):
-        for spelling, flags in ((heard, 0), (term if distinctive(term) else "", re.I)):
+        for spelling in (heard, term if distinctive(term) else ""):
             if spelling and spelling.casefold() in folded:  # Most of a long list is not in the text.
-                text = re.sub(rf"(?<!\w){re.escape(spelling)}(?!\w)", lambda _match: term, text, flags=flags)
+                text = re.sub(rf"(?<!\w){re.escape(spelling)}(?!\w)", lambda _match: term, text, flags=re.I)
                 folded = text.casefold()
     return text
 
