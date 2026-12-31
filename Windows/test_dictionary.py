@@ -20,6 +20,12 @@ class DictionaryTests(unittest.TestCase):
     def test_a_name_that_starts_a_sentence_is_learned_at_once(self):
         self.assertEqual(corrections("Wrenlo is my city.", "Wrenlow is my city."), [("Wrenlo", "Wrenlow", True)])
 
+    def test_replaces_a_heard_spelling_whatever_its_capitals(self):
+        vocabulary = "cube control => kubectl"
+        for text in ("run cube control now", "run Cube control now", "run Cube Control now", "run CUBE CONTROL now"):
+            self.assertEqual(apply(text, vocabulary), "run kubectl now", text)
+        self.assertEqual(apply("Cube controls stay.", vocabulary), "Cube controls stay.")
+
     def test_ignores_changes_of_mind(self):
         for before, after in (("See you on Monday then.", "See you on Sunday then."),
                               ("Send the blue one.", "Send the large one."),
